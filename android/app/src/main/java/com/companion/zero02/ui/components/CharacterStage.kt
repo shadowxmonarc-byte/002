@@ -1,0 +1,171 @@
+package com.companion.zero02.ui.components
+
+import android.net.Uri
+import android.view.TextureView
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.companion.zero02.character.FilamentCharacterStage
+import com.companion.zero02.data.AnimationTrack
+import com.companion.zero02.data.CharacterAssetStatus
+import com.companion.zero02.data.ConversationMood
+import com.companion.zero02.data.FacialExpression
+import com.companion.zero02.data.RenderQualityPreset
+import com.companion.zero02.data.VoiceCallState
+import com.companion.zero02.ui.theme.Zero02Colors
+
+@Composable
+fun CharacterStage(
+    modifier: Modifier = Modifier,
+    customGlbUri: Uri?,
+    voiceState: VoiceCallState,
+    audioLevel: Float,
+    currentExpression: FacialExpression,
+    currentMood: ConversationMood,
+    chatMode: Boolean,
+    isTalking: Boolean,
+    qualityPreset: RenderQualityPreset,
+    idleAnimIndex: Int,
+    speakingAnimIndex: Int,
+    manualOverride: Boolean,
+    selectedAnimIndex: Int,
+    characterStatus: CharacterAssetStatus,
+    onAnimationsDiscovered: (List<AnimationTrack>) -> Unit,
+    onAssetStatusChanged: (CharacterAssetStatus) -> Unit,
+    onPickGlb: () -> Unit
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var stageRef by remember { mutableStateOf<FilamentCharacterStage?>(null) }
+
+    Box(modifier = modifier) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                TextureView(ctx).also { textureView ->
+                    val stage = FilamentCharacterStage(
+                        context = context.applicationContext,
+                        textureView = textureView,
+                        onAnimationsDiscovered = onAnimationsDiscovered,
+                        onAssetStatusChanged = onAssetStatusChanged
+                    )
+                    stageRef = stage
+                    stage.start()
+                }
+            }
+        )
+
+        DisposableEffect(lifecycleOwner, stageRef) {
+            val stage = stageRef
+            val observer = LifecycleEventObserver { _, event ->
+                when (event) {
+                    Lifecycle.Event.ON_RESUME -> stage?.start()
+                    Lifecycle.Event.ON_PAUSE -> stage?.stop()
+                    else -> Unit
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose {
+                lifecycleOwner.lifecycle.removeObserver(observer)
+                stage?.destroy()
+            }
+        }
+
+        LaunchedEffect(stageRef, customGlbUri) {
+            val stage = stageRef ?: return@LaunchedEffect
+            if (customGlbUri != null) {
+                stage.loadFromUri(customGlbUri)
+            } else {
+                stage.loadBundledCharacter()
+            }
+        }
+
+        LaunchedEffect(stageRef, qualityPreset) {
+            stageRef?.applyQualityPreset(qualityPreset)
+        }
+
+        SideEffect {
+            stageRef?.updatePlaybackState(
+                voiceState = voiceState,
+                audioLevel = audioLevel,
+                expression = currentExpression,
+                mood = currentMood,
+                chatMode = chatMode,
+                isTalking = isTalking,
+                idleIndex = idleAnimIndex,
+                speakingIndex = speakingAnimIndex,
+                manualOverride = manualOverride,
+                selectedIndex = selectedAnimIndex
+            )
+        }
+
+        // Empty-stage prompt only if neither bundled character.glb nor custom GLB is loaded
+        if (!characterStatus.isLoaded && characterStatus.errorMessage != null && !chatMode) {
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(24.dp),
+                shape = RoundedCornerShape(20.dp),
+                color = Zero02Colors.SurfaceDark.copy(alpha = 0.92f),
+                border = BorderStroke(1.dp, Zero02Colors.BorderSubtle)
+            ) {
+                Column(
+                    modifier = Modifier.padding(22.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Text(
+                        text = "Character GLB Required",
+                        color = Zero02Colors.TextPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = characterStatus.errorMessage,
+                        color = Zero02Colors.TextMuted,
+                        fontSize = 13.sp,
+                        textAlign = TextAlign.Center,
+                        lineHeight = 18.sp
+                    )
+                    Spacer(modifier = Modifier.height(16.dp))
+                    Button(
+                        onClick = onPickGlb,
+                        colors = ButtonDefaults.buttonColors(containerColor = Zero02Colors.RoseAccent)
+                    ) {
+                        Text("Pick GLB From Device")
+                    }
+                }
+            }
+        }
+    }
+}

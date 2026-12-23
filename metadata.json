@@ -1,0 +1,6 @@
+{
+  "name": "002",
+  "description": "Native Android personal AI companion (002) with Kotlin, Jetpack Compose, Google Filament GLB 3D character viewer, Gemini Live voice, MediaProjection screen sharing, and real-time text chat.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
