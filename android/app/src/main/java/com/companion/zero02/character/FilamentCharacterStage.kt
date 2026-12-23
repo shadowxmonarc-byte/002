@@ -708,19 +708,19 @@ class FilamentCharacterStage(
         val engine = modelViewer.engine
         val scene = modelViewer.scene
         if (keyLightEntity != 0) {
-            scene.removeEntity(keyLightEntity)
+            scene.remove(keyLightEntity)
             engine.destroyEntity(keyLightEntity)
             EntityManager.get().destroy(keyLightEntity)
             keyLightEntity = 0
         }
         if (fillLightEntity != 0) {
-            scene.removeEntity(fillLightEntity)
+            scene.remove(fillLightEntity)
             engine.destroyEntity(fillLightEntity)
             EntityManager.get().destroy(fillLightEntity)
             fillLightEntity = 0
         }
         if (rimLightEntity != 0) {
-            scene.removeEntity(rimLightEntity)
+            scene.remove(rimLightEntity)
             engine.destroyEntity(rimLightEntity)
             EntityManager.get().destroy(rimLightEntity)
             rimLightEntity = 0
