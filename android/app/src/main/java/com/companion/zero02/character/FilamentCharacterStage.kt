@@ -1,3 +1,4 @@
+```kotlin
 package com.companion.zero02.character
 
 import android.annotation.SuppressLint
@@ -13,7 +14,9 @@ import com.companion.zero02.data.FacialExpression
 import com.companion.zero02.data.RenderQualityPreset
 import com.companion.zero02.data.VoiceCallState
 import com.google.android.filament.Box
+import com.google.android.filament.Engine
 import com.google.android.filament.EntityManager
+import com.google.android.filament.View
 import com.google.android.filament.IndirectLight
 import com.google.android.filament.LightManager
 import com.google.android.filament.Skybox
@@ -72,7 +75,10 @@ class FilamentCharacterStage(
         val isNamedDome: Boolean
     )
 
-    private val modelViewer = ModelViewer(textureView)
+    private val modelViewer = ModelViewer(
+        textureView = textureView,
+        engine = Engine.create(Engine.Backend.OPENGL)
+    )
     private val expressionController = FacialExpressionController()
 
     private val choreographer = Choreographer.getInstance()
@@ -194,6 +200,10 @@ class FilamentCharacterStage(
     private fun configureStudioLighting() {
         val engine = modelViewer.engine
         val scene = modelViewer.scene
+        val view = modelViewer.view
+        view.isPostProcessingEnabled = false
+        view.isShadowingEnabled = false
+        view.antiAliasing = View.AntiAliasing.NONE
 
         skybox = Skybox.Builder()
             .color(curSkyR, curSkyG, curSkyB, 1.0f)
@@ -222,7 +232,7 @@ class FilamentCharacterStage(
             .color(curKeyR, curKeyG, curKeyB)
             .intensity(curKeyInt)
             .direction(-0.45f, -0.75f, -0.48f)
-            .castShadows(true)
+            .castShadows(false)
             .build(engine, keyLightEntity)
         scene.addEntity(keyLightEntity)
 
@@ -254,7 +264,7 @@ class FilamentCharacterStage(
     }
 
     fun applyQualityPreset(preset: RenderQualityPreset) {
-        modelViewer.view.setSampleCount(preset.msaaSamples)
+        modelViewer.view.isShadowingEnabled = (preset == RenderQualityPreset.HIGH_FIDELITY)
     }
 
     fun updatePlaybackState(
@@ -503,231 +513,4 @@ class FilamentCharacterStage(
         val asset = modelViewer.asset ?: return
         val tm = modelViewer.engine.transformManager
         val rootInst = tm.getInstance(asset.root)
-        if (rootInst == 0) return
-
-        val talkingOrEmoting = isTalking ||
-            voiceState == VoiceCallState.SPEAKING ||
-            currentExpression != FacialExpression.NEUTRAL
-
-        val targetModeBlend = if (isChatMode) 1f else 0f
-        val targetZoomBlend = if (isChatMode && talkingOrEmoting) 1f else 0f
-
-        if (snapImmediate || !framingInitialized) {
-            chatModeBlend = targetModeBlend
-            chatZoomBlend = targetZoomBlend
-            framingInitialized = true
-        } else {
-            val kMode = 1f - exp(-4.8f * deltaSeconds)
-            val kZoom = 1f - exp(-3.4f * deltaSeconds)
-            chatModeBlend += (targetModeBlend - chatModeBlend) * kMode
-            chatZoomBlend += (targetZoomBlend - chatZoomBlend) * kZoom
-        }
-
-        // Stage: full-body + witch hat framed symmetrically
-        val stageScale = 2.15f / charSpan
-        val stagePivotY = charCenterY
-        val stageOffsetY = 0f
-
-        // Chat calm: waist-up framing placing eyes/face in upper-middle (~32% from top) & hat uncropped
-        val chatCalmScale = 4.60f / charHeight
-        val chatZoomScale = 5.45f / charHeight
-        val chatScale = chatCalmScale + (chatZoomScale - chatCalmScale) * chatZoomBlend
-        val chatPivotY = charMinY + 0.78f * charHeight
-        val chatOffsetY = 0.48f + (0.42f - 0.48f) * chatZoomBlend
-
-        curScale = stageScale + (chatScale - stageScale) * chatModeBlend
-        curPivotY = stagePivotY + (chatPivotY - stagePivotY) * chatModeBlend
-        curOffsetY = stageOffsetY + (chatOffsetY - stageOffsetY) * chatModeBlend
-
-        Matrix.setIdentityM(rootTransform, 0)
-        Matrix.translateM(rootTransform, 0, 0f, curOffsetY, 0f)
-        Matrix.scaleM(rootTransform, 0, curScale, curScale, curScale)
-        Matrix.translateM(rootTransform, 0, -charCenterX, -curPivotY, -charCenterZ)
-        tm.setTransform(rootInst, rootTransform)
-    }
-
-    private fun updateMoodEnvironment(deltaSeconds: Float) {
-        val target = moodSpec(currentMood)
-        val k = 1f - exp(-2.8f * deltaSeconds)
-
-        curSkyR += (target.skyR - curSkyR) * k
-        curSkyG += (target.skyG - curSkyG) * k
-        curSkyB += (target.skyB - curSkyB) * k
-        curKeyR += (target.keyR - curKeyR) * k
-        curKeyG += (target.keyG - curKeyG) * k
-        curKeyB += (target.keyB - curKeyB) * k
-        curKeyInt += (target.keyIntensity - curKeyInt) * k
-        curFillR += (target.fillR - curFillR) * k
-        curFillG += (target.fillG - curFillG) * k
-        curFillB += (target.fillB - curFillB) * k
-        curFillInt += (target.fillIntensity - curFillInt) * k
-        curRimR += (target.rimR - curRimR) * k
-        curRimG += (target.rimG - curRimG) * k
-        curRimB += (target.rimB - curRimB) * k
-        curRimInt += (target.rimIntensity - curRimInt) * k
-
-        skybox?.setColor(curSkyR, curSkyG, curSkyB, 1.0f)
-
-        val lm = modelViewer.engine.lightManager
-        if (keyLightEntity != 0) {
-            val inst = lm.getInstance(keyLightEntity)
-            if (inst != 0) {
-                lm.setColor(inst, curKeyR, curKeyG, curKeyB)
-                lm.setIntensity(inst, curKeyInt)
-            }
-        }
-        if (fillLightEntity != 0) {
-            val inst = lm.getInstance(fillLightEntity)
-            if (inst != 0) {
-                lm.setColor(inst, curFillR, curFillG, curFillB)
-                lm.setIntensity(inst, curFillInt)
-            }
-        }
-        if (rimLightEntity != 0) {
-            val inst = lm.getInstance(rimLightEntity)
-            if (inst != 0) {
-                lm.setColor(inst, curRimR, curRimG, curRimB)
-                lm.setIntensity(inst, curRimInt)
-            }
-        }
-    }
-
-    private fun readAssetToDirectBuffer(assetPath: String): ByteBuffer {
-        return try {
-            context.assets.openFd(assetPath).use { afd ->
-                val totalSize = afd.length.toInt()
-                if (totalSize <= 0) {
-                    return context.assets.open(assetPath).use { readStreamToDirectBuffer(it) }
-                }
-                val direct = ByteBuffer.allocateDirect(totalSize).order(ByteOrder.nativeOrder())
-                afd.createInputStream().use { input ->
-                    val chunk = ByteArray(128 * 1024)
-                    var remaining = totalSize
-                    while (remaining > 0) {
-                        val toRead = minOf(chunk.size, remaining)
-                        val read = input.read(chunk, 0, toRead)
-                        if (read <= 0) break
-                        direct.put(chunk, 0, read)
-                        remaining -= read
-                    }
-                }
-                direct.flip()
-                direct
-            }
-        } catch (e: FileNotFoundException) {
-            if (e.message?.contains("compressed", ignoreCase = true) == true) {
-                context.assets.open(assetPath).use { readStreamToDirectBuffer(it) }
-            } else {
-                throw e
-            }
-        }
-    }
-
-    private fun readStreamToDirectBuffer(input: java.io.InputStream): ByteBuffer {
-        val output = ByteArrayOutputStream()
-        val chunk = ByteArray(64 * 1024)
-        while (true) {
-            val read = input.read(chunk)
-            if (read <= 0) break
-            output.write(chunk, 0, read)
-        }
-        val bytes = output.toByteArray()
-        return ByteBuffer.allocateDirect(bytes.size)
-            .order(ByteOrder.nativeOrder())
-            .apply {
-                put(bytes)
-                rewind()
-            }
-    }
-
-    private val frameCallback = object : Choreographer.FrameCallback {
-        override fun doFrame(frameTimeNanos: Long) {
-            if (!isRunning) return
-            choreographer.postFrameCallback(this)
-
-            if (startTimeNanos == 0L) {
-                startTimeNanos = frameTimeNanos
-                lastFrameNanos = frameTimeNanos
-            }
-            val elapsedSeconds = (frameTimeNanos - startTimeNanos) / 1_000_000_000.0
-            val deltaSeconds = ((frameTimeNanos - lastFrameNanos) / 1_000_000_000.0)
-                .toFloat()
-                .coerceIn(0.001f, 0.1f)
-            lastFrameNanos = frameTimeNanos
-
-            updateMoodEnvironment(deltaSeconds)
-            applyRootFramingTransform(snapImmediate = false, deltaSeconds = deltaSeconds)
-
-            val animator = modelViewer.animator
-            val talkingActive = isTalking || voiceState == VoiceCallState.SPEAKING
-            if (animator != null && animator.animationCount > 0) {
-                val count = animator.animationCount
-                val activeIndex = when {
-                    manualOverride -> selectedAnimIndex.coerceIn(0, count - 1)
-                    talkingActive && speakingAnimIndex in 0 until count ->
-                        speakingAnimIndex
-                    else -> idleAnimIndex.coerceIn(0, count - 1)
-                }
-                val duration = animator.getAnimationDuration(activeIndex).coerceAtLeast(0.01f)
-                val animTime = (elapsedSeconds % duration).toFloat()
-                animator.applyAnimation(activeIndex, animTime)
-
-                val mouthTarget = if (talkingActive) {
-                    if (voiceState == VoiceCallState.SPEAKING) audioLevel else 0.52f
-                } else {
-                    0f
-                }
-                expressionController.applyFrame(
-                    engine = modelViewer.engine,
-                    targetExpression = currentExpression,
-                    isTalking = talkingActive,
-                    mouthRms = mouthTarget,
-                    deltaSeconds = deltaSeconds
-                )
-
-                animator.updateBoneMatrices()
-            }
-
-            modelViewer.render(frameTimeNanos)
-        }
-    }
-
-    fun start() {
-        if (isRunning) return
-        isRunning = true
-        choreographer.postFrameCallback(frameCallback)
-    }
-
-    fun stop() {
-        isRunning = false
-        choreographer.removeFrameCallback(frameCallback)
-    }
-
-    fun destroy() {
-        stop()
-        val engine = modelViewer.engine
-        val scene = modelViewer.scene
-        if (keyLightEntity != 0) {
-            scene.remove(keyLightEntity)
-            engine.destroyEntity(keyLightEntity)
-            EntityManager.get().destroy(keyLightEntity)
-            keyLightEntity = 0
-        }
-        if (fillLightEntity != 0) {
-            scene.remove(fillLightEntity)
-            engine.destroyEntity(fillLightEntity)
-            EntityManager.get().destroy(fillLightEntity)
-            fillLightEntity = 0
-        }
-        if (rimLightEntity != 0) {
-            scene.remove(rimLightEntity)
-            engine.destroyEntity(rimLightEntity)
-            EntityManager.get().destroy(rimLightEntity)
-            rimLightEntity = 0
-        }
-        indirectLight?.let { engine.destroyIndirectLight(it) }
-        indirectLight = null
-        skybox?.let { engine.destroySkybox(it) }
-        skybox = null
-    }
-}
+    
