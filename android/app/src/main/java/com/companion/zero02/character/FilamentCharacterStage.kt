@@ -77,7 +77,7 @@ class FilamentCharacterStage(
 
     private val modelViewer = ModelViewer(
         textureView = textureView,
-        engine = Engine.create(Engine.Backend.OPENGL)
+        engine = Engine.Builder().backend(Engine.Backend.OPENGL).build()
     )
     private val expressionController = FacialExpressionController()
 
@@ -201,9 +201,9 @@ class FilamentCharacterStage(
         val engine = modelViewer.engine
         val scene = modelViewer.scene
         val view = modelViewer.view
-        view.isPostProcessingEnabled = false
-        view.isShadowingEnabled = false
-        view.antiAliasing = View.AntiAliasing.NONE
+        view.setPostProcessingEnabled(false)
+        view.setShadowingEnabled(false)
+        view.setAntiAliasing(View.AntiAliasing.NONE)
 
         skybox = Skybox.Builder()
             .color(curSkyR, curSkyG, curSkyB, 1.0f)
@@ -264,7 +264,7 @@ class FilamentCharacterStage(
     }
 
     fun applyQualityPreset(preset: RenderQualityPreset) {
-        modelViewer.view.isShadowingEnabled = (preset == RenderQualityPreset.HIGH_FIDELITY)
+        modelViewer.view.setShadowingEnabled(preset == RenderQualityPreset.HIGH_FIDELITY)
     }
 
     fun updatePlaybackState(
@@ -512,5 +512,4 @@ class FilamentCharacterStage(
     private fun applyRootFramingTransform(snapImmediate: Boolean, deltaSeconds: Float) {
         val asset = modelViewer.asset ?: return
         val tm = modelViewer.engine.transformManager
-        val rootInst = tm.getInstance(asset.root)
-    
+        val rootInst = tm.getInstan
