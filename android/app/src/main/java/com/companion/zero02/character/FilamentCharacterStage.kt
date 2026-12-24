@@ -14,7 +14,6 @@ import com.companion.zero02.data.FacialExpression
 import com.companion.zero02.data.RenderQualityPreset
 import com.companion.zero02.data.VoiceCallState
 import com.google.android.filament.Box
-import com.google.android.filament.Engine
 import com.google.android.filament.EntityManager
 import com.google.android.filament.View
 import com.google.android.filament.IndirectLight
@@ -75,10 +74,7 @@ class FilamentCharacterStage(
         val isNamedDome: Boolean
     )
 
-    private val modelViewer = ModelViewer(
-        textureView = textureView,
-        engine = Engine.Builder().backend(Engine.Backend.OPENGL).build()
-    )
+    private val modelViewer = ModelViewer(textureView)
     private val expressionController = FacialExpressionController()
 
     private val choreographer = Choreographer.getInstance()
@@ -201,9 +197,9 @@ class FilamentCharacterStage(
         val engine = modelViewer.engine
         val scene = modelViewer.scene
         val view = modelViewer.view
-        view.setPostProcessingEnabled(false)
+        view.isPostProcessingEnabled = false
         view.setShadowingEnabled(false)
-        view.setAntiAliasing(View.AntiAliasing.NONE)
+        view.antiAliasing = View.AntiAliasing.NONE
 
         skybox = Skybox.Builder()
             .color(curSkyR, curSkyG, curSkyB, 1.0f)
@@ -512,4 +508,8 @@ class FilamentCharacterStage(
     private fun applyRootFramingTransform(snapImmediate: Boolean, deltaSeconds: Float) {
         val asset = modelViewer.asset ?: return
         val tm = modelViewer.engine.transformManager
-        val rootInst = tm.getInstan
+        val rootInst = tm.getInstance(asset.root)
+        if (rootInst == 0) return
+
+        val talkingOrEmoting = isTalking ||
+            voiceState == VoiceCallState.SPEAKING ||
