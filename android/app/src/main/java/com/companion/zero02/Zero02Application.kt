@@ -2,7 +2,6 @@ package com.companion.zero02
 
 import android.app.Application
 import android.util.Log
-import com.google.android.filament.utils.Utils
 
 class Zero02Application : Application() {
 
@@ -20,12 +19,6 @@ class Zero02Application : Application() {
             } catch (_: Throwable) {
             }
             previousHandler?.uncaughtException(thread, throwable)
-        }
-
-        try {
-            Utils.init()
-        } catch (t: Throwable) {
-            filamentInitError = "Filament Utils.init() failed:\n\n${Log.getStackTraceString(t)}"
         }
     }
 
