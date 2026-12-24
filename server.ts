@@ -599,8 +599,15 @@ async function startServer() {
     res.flushHeaders?.();
     res.write(": connected\n\n");
 
-    const writeEvent = (payload: Record<string, unknown>) => {
+    let clientClosed = false;
+    res.on("close", () => {
       if (!res.writableEnded) {
+        clientClosed = true;
+      }
+    });
+
+    const writeEvent = (payload: Record<string, unknown>) => {
+      if (!clientClosed && !res.writableEnded) {
         res.write(`data: ${JSON.stringify(payload)}\n\n`);
       }
     };
@@ -658,6 +665,7 @@ async function startServer() {
       };
 
       for await (const event of stream) {
+        if (clientClosed) break;
         if (
           event.event_type === "step.delta" &&
           event.delta?.type === "text" &&
@@ -707,16 +715,28 @@ async function startServer() {
         }
       }
 
+      if (clientClosed) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+
       if (!prefixResolved && prefixBuffer) {
         emitCleanText(prefixBuffer);
+      }
+
+      if (!fullReply.trim()) {
+        writeEvent({
+          type: "error",
+          message: "Gemini returned an empty response. Please try again.",
+        });
+        res.end();
+        return;
       }
 
       const finalExpression = taggedExpression || inferExpressionFromText(fullReply);
       const finalMood = inferMoodFromResponse(finalExpression, fullReply);
       appendTurn(sessionId, "user", rawMessage, "text");
-      if (fullReply.trim()) {
-        appendTurn(sessionId, "assistant", fullReply, "text");
-      }
+      appendTurn(sessionId, "assistant", fullReply, "text");
 
       writeEvent({
         type: "done",
@@ -731,7 +751,7 @@ async function startServer() {
           ? err.message
           : "Unable to connect to Gemini AI. Please verify server configuration.";
       writeEvent({ type: "error", message });
-      res.end();
+      if (!res.writableEnded) res.end();
     }
   });
 

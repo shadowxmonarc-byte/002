@@ -34,8 +34,10 @@ import com.google.android.filament.gltfio.AssetLoader
 import com.google.android.filament.gltfio.FilamentAsset
 import com.google.android.filament.gltfio.ResourceLoader
 import com.google.android.filament.gltfio.UbershaderProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import java.io.FileNotFoundException
 import java.nio.ByteBuffer
 import kotlin.math.abs
@@ -123,6 +125,13 @@ class FilamentCharacterStage(
     private var assetEntitiesAdded = false
     private var reportedFirstFrame = false
     private var lastActiveAnimIndex = -1
+    @Volatile private var activeLoadId = 0
+    private var pendingSourceLabel = "assets/002_character.glb"
+    private var pendingTracks: List<AnimationTrack> = emptyList()
+    private var lastAsyncProgress = -1f
+    private var lastAsyncProgressNanos = 0L
+    private var lastAsyncUiUpdateNanos = 0L
+    private var syncFallbackAttempted = false
 
     private var keyLightEntity = 0
     private var fillLightEntity = 0
@@ -454,33 +463,91 @@ class FilamentCharacterStage(
     suspend fun loadBundledCharacter() {
         val label = "assets/002_character.glb"
         if (isDestroyed) return
+        val loadId = ++activeLoadId
+        pendingSourceLabel = label
         onAssetStatusChanged(
             CharacterAssetStatus(
-                isLoaded = currentAsset != null,
+                isLoaded = currentAsset != null && assetEntitiesAdded,
                 isLoading = true,
                 sourceLabel = label,
+                progressMessage = "Checking $label...",
                 errorMessage = null
             )
         )
         try {
             onStageStep("GLB_PREPARE")
-            val buffer = withContext(Dispatchers.IO) {
-                try {
-                    GlbCompatibilityProcessor.loadAssetAsCompatibleGlbBuffer(
-                        context,
-                        "002_character.glb"
-                    )
-                } catch (_: FileNotFoundException) {
-                    GlbCompatibilityProcessor.loadAssetAsCompatibleGlbBuffer(
-                        context,
-                        "models/character.glb"
-                    )
+            val buffer = withTimeout(90_000L) {
+                withContext(Dispatchers.IO) {
+                    try {
+                        GlbCompatibilityProcessor.loadAssetAsCompatibleGlbBuffer(
+                            context = context,
+                            assetPath = "002_character.glb",
+                            onProgress = { msg ->
+                                if (!isDestroyed && loadId == activeLoadId) {
+                                    onAssetStatusChanged(
+                                        CharacterAssetStatus(
+                                            isLoaded = currentAsset != null && assetEntitiesAdded,
+                                            isLoading = true,
+                                            sourceLabel = label,
+                                            progressMessage = msg,
+                                            errorMessage = null
+                                        )
+                                    )
+                                }
+                            },
+                            isCancelled = { isDestroyed || loadId != activeLoadId }
+                        )
+                    } catch (_: FileNotFoundException) {
+                        GlbCompatibilityProcessor.loadAssetAsCompatibleGlbBuffer(
+                            context = context,
+                            assetPath = "models/character.glb",
+                            onProgress = { msg ->
+                                if (!isDestroyed && loadId == activeLoadId) {
+                                    onAssetStatusChanged(
+                                        CharacterAssetStatus(
+                                            isLoaded = currentAsset != null && assetEntitiesAdded,
+                                            isLoading = true,
+                                            sourceLabel = label,
+                                            progressMessage = msg,
+                                            errorMessage = null
+                                        )
+                                    )
+                                }
+                            },
+                            isCancelled = { isDestroyed || loadId != activeLoadId }
+                        )
+                    }
                 }
             }
-            if (!isDestroyed) {
-                applyGlbBuffer(buffer, label)
+            if (isDestroyed || loadId != activeLoadId) {
+                if (loadId == activeLoadId) {
+                    onAssetStatusChanged(
+                        CharacterAssetStatus(
+                            isLoaded = false,
+                            isLoading = false,
+                            sourceLabel = label,
+                            progressMessage = null
+                        )
+                    )
+                }
+                return
             }
+            applyGlbBuffer(buffer, label)
+        } catch (_: CancellationException) {
+            if (!isDestroyed && loadId == activeLoadId) {
+                onAssetStatusChanged(
+                    CharacterAssetStatus(
+                        isLoaded = currentAsset != null && assetEntitiesAdded,
+                        isLoading = false,
+                        sourceLabel = label,
+                        progressMessage = null,
+                        errorMessage = "Loading took too long or was cancelled. Tap Retry to load $label."
+                    )
+                )
+            }
+            onFirstCharacterFrameRendered()
         } catch (_: FileNotFoundException) {
+            if (loadId != activeLoadId) return
             onAnimationsDiscovered(emptyList())
             onAssetStatusChanged(
                 CharacterAssetStatus(
@@ -488,11 +555,13 @@ class FilamentCharacterStage(
                     isLoading = false,
                     isMissingBundledGlb = true,
                     sourceLabel = label,
+                    progressMessage = null,
                     errorMessage = "002_character.glb not found in app/src/main/assets/. Place your GLB at android/app/src/main/assets/002_character.glb."
                 )
             )
             onFirstCharacterFrameRendered()
         } catch (t: Throwable) {
+            if (loadId != activeLoadId) return
             onAnimationsDiscovered(emptyList())
             onAssetStatusChanged(
                 CharacterAssetStatus(
@@ -500,6 +569,7 @@ class FilamentCharacterStage(
                     isLoading = false,
                     isMissingBundledGlb = false,
                     sourceLabel = label,
+                    progressMessage = null,
                     errorMessage = t.message ?: "Failed to load bundled 002_character.glb (${t.javaClass.simpleName})"
                 )
             )
@@ -510,29 +580,65 @@ class FilamentCharacterStage(
     suspend fun loadFromUri(uri: Uri) {
         val label = uri.lastPathSegment ?: "Picked GLB"
         if (isDestroyed) return
+        val loadId = ++activeLoadId
+        pendingSourceLabel = label
         onAssetStatusChanged(
             CharacterAssetStatus(
-                isLoaded = currentAsset != null,
+                isLoaded = currentAsset != null && assetEntitiesAdded,
                 isLoading = true,
                 sourceLabel = label,
+                progressMessage = "Opening $label...",
                 errorMessage = null
             )
         )
         try {
             onStageStep("GLB_PREPARE")
-            val buffer = withContext(Dispatchers.IO) {
-                GlbCompatibilityProcessor.loadUriAsCompatibleGlbBuffer(context, uri)
+            val buffer = withTimeout(90_000L) {
+                withContext(Dispatchers.IO) {
+                    GlbCompatibilityProcessor.loadUriAsCompatibleGlbBuffer(
+                        context = context,
+                        uri = uri,
+                        onProgress = { msg ->
+                            if (!isDestroyed && loadId == activeLoadId) {
+                                onAssetStatusChanged(
+                                    CharacterAssetStatus(
+                                        isLoaded = currentAsset != null && assetEntitiesAdded,
+                                        isLoading = true,
+                                        sourceLabel = label,
+                                        progressMessage = msg,
+                                        errorMessage = null
+                                    )
+                                )
+                            }
+                        },
+                        isCancelled = { isDestroyed || loadId != activeLoadId }
+                    )
+                }
             }
-            if (!isDestroyed) {
-                applyGlbBuffer(buffer, label)
+            if (isDestroyed || loadId != activeLoadId) return
+            applyGlbBuffer(buffer, label)
+        } catch (_: CancellationException) {
+            if (!isDestroyed && loadId == activeLoadId) {
+                onAssetStatusChanged(
+                    CharacterAssetStatus(
+                        isLoaded = currentAsset != null && assetEntitiesAdded,
+                        isLoading = false,
+                        sourceLabel = label,
+                        progressMessage = null,
+                        errorMessage = "Loading timed out or was cancelled for $label. Tap Retry."
+                    )
+                )
             }
+            onFirstCharacterFrameRendered()
         } catch (t: Throwable) {
+            if (loadId != activeLoadId) return
             onAssetStatusChanged(
                 CharacterAssetStatus(
-                    isLoaded = currentAsset != null,
+                    isLoaded = currentAsset != null && assetEntitiesAdded,
                     isLoading = false,
                     isMissingBundledGlb = false,
                     sourceLabel = label,
+                    progressMessage = null,
                     errorMessage = t.message ?: "Unable to load selected GLB file (${t.javaClass.simpleName})."
                 )
             )
@@ -551,15 +657,28 @@ class FilamentCharacterStage(
         }
         assetResourcesReady = false
         activeGlbBuffer = null
+        lastAsyncProgress = -1f
+        lastAsyncProgressNanos = 0L
+        syncFallbackAttempted = false
     }
 
     private fun applyGlbBuffer(directBuffer: ByteBuffer, sourceLabel: String) {
         if (isDestroyed) return
         onStageStep("GLB_UPLOAD")
+        onAssetStatusChanged(
+            CharacterAssetStatus(
+                isLoaded = false,
+                isLoading = true,
+                sourceLabel = sourceLabel,
+                progressMessage = "Parsing 3D geometry...",
+                errorMessage = null
+            )
+        )
 
         destroyCurrentAsset()
         reportedFirstFrame = false
         lastActiveAnimIndex = -1
+        pendingSourceLabel = sourceLabel
 
         // Keep directBuffer strongly referenced until async ResourceLoader completes
         activeGlbBuffer = directBuffer
@@ -575,6 +694,11 @@ class FilamentCharacterStage(
             assetEntitiesAdded = true
             asset.releaseSourceData()
             activeGlbBuffer = null
+        } else {
+            lastAsyncProgress = 0f
+            lastAsyncProgressNanos = System.nanoTime()
+            lastAsyncUiUpdateNanos = 0L
+            syncFallbackAttempted = false
         }
 
         val animator = asset.instance?.animator
@@ -592,7 +716,7 @@ class FilamentCharacterStage(
         expressionController.bindAsset(asset)
         expressionController.captureRestPose(engine)
 
-        val tracks = if (animator != null && animator.animationCount > 0) {
+        pendingTracks = if (animator != null && animator.animationCount > 0) {
             (0 until animator.animationCount).map { idx ->
                 val rawName = animator.getAnimationName(idx).orEmpty()
                 AnimationTrack(
@@ -606,13 +730,34 @@ class FilamentCharacterStage(
         }
 
         onStageStep("FIRST_RENDER")
-        onAnimationsDiscovered(tracks)
+        onAnimationsDiscovered(pendingTracks)
+
+        // Keep isLoading=true until textures finish uploading AND the first frame actually renders
+        onAssetStatusChanged(
+            CharacterAssetStatus(
+                isLoaded = false,
+                isLoading = true,
+                isMissingBundledGlb = false,
+                sourceLabel = sourceLabel,
+                progressMessage = if (assetResourcesReady) "Rendering character..." else "Uploading textures...",
+                errorMessage = null,
+                morphTargetsDetected = expressionController.capabilities.morphTargetCount,
+                facialCapabilities = expressionController.capabilities
+            )
+        )
+    }
+
+    private fun markCharacterVisible() {
+        if (reportedFirstFrame) return
+        reportedFirstFrame = true
+        onFirstCharacterFrameRendered()
         onAssetStatusChanged(
             CharacterAssetStatus(
                 isLoaded = true,
                 isLoading = false,
                 isMissingBundledGlb = false,
-                sourceLabel = sourceLabel,
+                sourceLabel = pendingSourceLabel,
+                progressMessage = null,
                 errorMessage = null,
                 morphTargetsDetected = expressionController.capabilities.morphTargetCount,
                 facialCapabilities = expressionController.capabilities
@@ -862,17 +1007,59 @@ class FilamentCharacterStage(
 
             val asset = currentAsset
             if (asset != null && !assetResourcesReady) {
-                resourceLoader.asyncUpdateLoad()
-                if (resourceLoader.asyncGetLoadProgress() >= 1.0f) {
-                    assetResourcesReady = true
-                    if (!assetEntitiesAdded) {
-                        scene.addEntities(asset.entities)
-                        assetEntitiesAdded = true
-                        lastDomeChatState = null
-                        syncEnvironmentDomeVisibility()
+                try {
+                    resourceLoader.asyncUpdateLoad()
+                    val progress = resourceLoader.asyncGetLoadProgress().coerceIn(0f, 1f)
+                    if (progress > lastAsyncProgress + 0.005f) {
+                        lastAsyncProgress = progress
+                        lastAsyncProgressNanos = frameTimeNanos
                     }
-                    asset.releaseSourceData()
-                    activeGlbBuffer = null
+                    if (frameTimeNanos - lastAsyncUiUpdateNanos > 250_000_000L && progress < 1f) {
+                        lastAsyncUiUpdateNanos = frameTimeNanos
+                        val pct = (progress * 100f).toInt().coerceIn(0, 99)
+                        onAssetStatusChanged(
+                            CharacterAssetStatus(
+                                isLoaded = false,
+                                isLoading = true,
+                                sourceLabel = pendingSourceLabel,
+                                progressMessage = "Uploading textures ($pct%)...",
+                                errorMessage = null,
+                                morphTargetsDetected = expressionController.capabilities.morphTargetCount,
+                                facialCapabilities = expressionController.capabilities
+                            )
+                        )
+                    }
+                    val stalled = lastAsyncProgressNanos > 0L &&
+                        (frameTimeNanos - lastAsyncProgressNanos) > 25_000_000_000L
+                    if (progress >= 1.0f || stalled) {
+                        if (stalled && !syncFallbackAttempted) {
+                            syncFallbackAttempted = true
+                            resourceLoader.asyncCancelLoad()
+                            resourceLoader.loadResources(asset)
+                        }
+                        assetResourcesReady = true
+                        if (!assetEntitiesAdded) {
+                            scene.addEntities(asset.entities)
+                            assetEntitiesAdded = true
+                            lastDomeChatState = null
+                            syncEnvironmentDomeVisibility()
+                        }
+                        asset.releaseSourceData()
+                        activeGlbBuffer = null
+                    }
+                } catch (t: Throwable) {
+                    destroyCurrentAsset()
+                    reportedFirstFrame = true
+                    onFirstCharacterFrameRendered()
+                    onAssetStatusChanged(
+                        CharacterAssetStatus(
+                            isLoaded = false,
+                            isLoading = false,
+                            sourceLabel = pendingSourceLabel,
+                            progressMessage = null,
+                            errorMessage = t.message ?: "Failed to upload 3D textures (${t.javaClass.simpleName})."
+                        )
+                    )
                 }
             }
 
@@ -934,8 +1121,7 @@ class FilamentCharacterStage(
                     renderer.render(view)
                     renderer.endFrame()
                     if (assetEntitiesAdded && !reportedFirstFrame) {
-                        reportedFirstFrame = true
-                        onFirstCharacterFrameRendered()
+                        markCharacterVisible()
                     }
                 }
             }
@@ -945,6 +1131,7 @@ class FilamentCharacterStage(
     fun start() {
         if (isRunning || isDestroyed) return
         isRunning = true
+        lastAsyncProgressNanos = System.nanoTime()
         choreographer.postFrameCallback(frameCallback)
     }
 
@@ -956,6 +1143,7 @@ class FilamentCharacterStage(
     fun destroy() {
         if (isDestroyed) return
         isDestroyed = true
+        activeLoadId++
         stop()
 
         destroyCurrentAsset()

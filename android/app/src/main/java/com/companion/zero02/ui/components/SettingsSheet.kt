@@ -123,10 +123,11 @@ fun SettingsSheet(
                 ) {
                     Text(
                         text = when {
-                            characterStatus.isLoading -> "Loading & optimizing ${characterStatus.sourceLabel}..."
+                            characterStatus.isLoading -> characterStatus.progressMessage
+                                ?: "Loading ${characterStatus.sourceLabel}..."
                             characterStatus.errorMessage != null -> characterStatus.errorMessage
                             characterStatus.isLoaded -> "Loaded: ${characterStatus.sourceLabel}"
-                            else -> "Loading assets/002_character.glb"
+                            else -> "Ready: assets/002_character.glb"
                         },
                         fontSize = 13.sp,
                         color = when {
@@ -274,18 +275,23 @@ fun SettingsSheet(
 
             // Secure Backend Bridge URL
             SectionLabel("Secure Backend Bridge")
-            val normalizedDraft = CompanionApiClient.normalizeBackendUrl(backendUrl)
-            val draftValidationError = CompanionApiClient.validationError(normalizedDraft)
+            val draftValidationError = CompanionApiClient.validationError(backendUrl)
+            val isEmulator = remember { CompanionApiClient.isAndroidEmulator() }
             OutlinedTextField(
                 value = backendUrl,
                 onValueChange = { backendUrl = it },
                 label = { Text("Backend URL") },
                 isError = draftValidationError != null,
-                placeholder = { Text("https://my-002-app.run.app") },
+                placeholder = {
+                    Text(if (isEmulator) "http://10.0.2.2:3000" else "https://your-deployed-server.run.app")
+                },
                 supportingText = {
                     Text(
-                        text = draftValidationError
-                            ?: "Real phone par 10.0.2.2 ya literal 'x' mat daalo. App ko publish karke live https:// URL paste karo, ya PC ka real numeric Wi-Fi IP daalo (jaise http://192.168.1.50:3000).",
+                        text = draftValidationError ?: if (isEmulator) {
+                            "Emulator detected: use http://10.0.2.2:3000 for local server or a deployed https:// URL."
+                        } else {
+                            "Real phone: enter a deployed https:// URL, or your PC's Wi-Fi IPv4 (4 numbers 0–255, e.g. http://192.168.1.50:3000). Do not use 10.0.2.2, localhost, or 'x'."
+                        },
                         fontSize = 11.sp,
                         color = if (draftValidationError != null) Zero02Colors.RoseGlow else Zero02Colors.TextMuted,
                         lineHeight = 15.sp
@@ -305,28 +311,32 @@ fun SettingsSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = backendHealth?.message ?: "Not tested yet",
+                    text = draftValidationError ?: backendHealth?.message ?: "Not tested yet",
                     fontSize = 12.sp,
                     color = when {
+                        draftValidationError != null -> Zero02Colors.RoseGlow
                         backendHealth == null -> Zero02Colors.TextMuted
                         backendHealth.ok && backendHealth.geminiConfigured -> Zero02Colors.EmeraldActive
                         else -> Zero02Colors.RoseGlow
                     },
                     modifier = Modifier.weight(1f)
                 )
-                TextButton(onClick = {
-                    onSaveSettings(
-                        settings.copy(
-                            backendUrl = backendUrl,
-                            selectedVoice = selectedVoice,
-                            personaInstruction = persona,
-                            qualityPreset = quality,
-                            idleAnimationIndex = idleAnim,
-                            speakingReactionAnimationIndex = speakAnim
+                TextButton(
+                    enabled = draftValidationError == null,
+                    onClick = {
+                        onSaveSettings(
+                            settings.copy(
+                                backendUrl = CompanionApiClient.normalizeBackendUrl(backendUrl),
+                                selectedVoice = selectedVoice,
+                                personaInstruction = persona,
+                                qualityPreset = quality,
+                                idleAnimationIndex = idleAnim,
+                                speakingReactionAnimationIndex = speakAnim
+                            )
                         )
-                    )
-                    onTestConnection()
-                }) {
+                        onTestConnection()
+                    }
+                ) {
                     Icon(
                         Icons.Rounded.Refresh,
                         contentDescription = null,
@@ -339,10 +349,11 @@ fun SettingsSheet(
             Spacer(modifier = Modifier.height(4.dp))
 
             Button(
+                enabled = draftValidationError == null,
                 onClick = {
                     onSaveSettings(
                         settings.copy(
-                            backendUrl = backendUrl,
+                            backendUrl = CompanionApiClient.normalizeBackendUrl(backendUrl),
                             selectedVoice = selectedVoice,
                             personaInstruction = persona,
                             qualityPreset = quality,

@@ -1,7 +1,7 @@
 package com.companion.zero02.data
 
 import android.content.Context
-import com.companion.zero02.BuildConfig
+import com.companion.zero02.network.CompanionApiClient
 
 class SettingsStore(context: Context) {
     private val prefs = context.getSharedPreferences("zero02_prefs", Context.MODE_PRIVATE)
@@ -10,12 +10,11 @@ class SettingsStore(context: Context) {
         val qualityName = prefs.getString(KEY_QUALITY, RenderQualityPreset.MID_RANGE_BALANCED.name)
         val quality = RenderQualityPreset.entries.firstOrNull { it.name == qualityName }
             ?: RenderQualityPreset.MID_RANGE_BALANCED
+        val defaultUrl = CompanionApiClient.defaultBackendUrl()
+        val storedUrl = prefs.getString(KEY_BACKEND_URL, null)?.trim()
 
         return CompanionSettings(
-            backendUrl = prefs.getString(KEY_BACKEND_URL, BuildConfig.DEFAULT_BACKEND_URL)
-                ?.trim()
-                ?.ifEmpty { BuildConfig.DEFAULT_BACKEND_URL }
-                ?: BuildConfig.DEFAULT_BACKEND_URL,
+            backendUrl = if (storedUrl.isNullOrEmpty()) defaultUrl else storedUrl,
             selectedVoice = prefs.getString(KEY_VOICE, "Zephyr") ?: "Zephyr",
             personaInstruction = prefs.getString(KEY_PERSONA, "") ?: "",
             qualityPreset = quality,

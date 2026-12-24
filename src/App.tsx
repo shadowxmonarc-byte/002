@@ -635,6 +635,7 @@ export default function App() {
   };
 
   const handleSendChatMessage = async (trimmed: string) => {
+    if (!trimmed.trim() || chatStreaming) return;
     setChatError(null);
     const now = Date.now();
     const userMsg: ChatTurn = {

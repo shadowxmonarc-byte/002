@@ -88,6 +88,7 @@ data class ChatMessage(
     val text: String,
     val timestampMillis: Long,
     val isStreaming: Boolean = false,
+    val isFailed: Boolean = false,
     val source: String = "text"
 )
 
@@ -113,6 +114,7 @@ data class CharacterAssetStatus(
     val isLoading: Boolean = false,
     val isMissingBundledGlb: Boolean = false,
     val sourceLabel: String = "assets/002_character.glb",
+    val progressMessage: String? = null,
     val errorMessage: String? = null,
     val morphTargetsDetected: Int = 0,
     val facialCapabilities: FacialCapabilities = FacialCapabilities()

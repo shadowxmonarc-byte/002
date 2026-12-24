@@ -74,6 +74,7 @@ fun CharacterStage(
     onAnimationsDiscovered: (List<AnimationTrack>) -> Unit,
     onAssetStatusChanged: (CharacterAssetStatus) -> Unit,
     onPickGlb: () -> Unit,
+    onRetryLoad: () -> Unit = {},
     onDismissError: () -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -240,7 +241,7 @@ fun CharacterStage(
                     verticalArrangement = Arrangement.Center
                 ) {
                     Text(
-                        text = "Character GLB Required",
+                        text = if (characterStatus.isMissingBundledGlb) "Character GLB Required" else "Character Load Error",
                         color = Zero02Colors.TextPrimary,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold
@@ -254,11 +255,21 @@ fun CharacterStage(
                         lineHeight = 18.sp
                     )
                     Spacer(modifier = Modifier.height(16.dp))
-                    Button(
-                        onClick = onPickGlb,
-                        colors = ButtonDefaults.buttonColors(containerColor = Zero02Colors.RoseAccent)
-                    ) {
-                        Text("Pick GLB From Device")
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (!characterStatus.isMissingBundledGlb) {
+                            Button(
+                                onClick = onRetryLoad,
+                                colors = ButtonDefaults.buttonColors(containerColor = Zero02Colors.BlueAccent)
+                            ) {
+                                Text("Retry")
+                            }
+                        }
+                        Button(
+                            onClick = onPickGlb,
+                            colors = ButtonDefaults.buttonColors(containerColor = Zero02Colors.RoseAccent)
+                        ) {
+                            Text("Pick GLB")
+                        }
                     }
                 }
             }
@@ -286,7 +297,7 @@ fun CharacterStage(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "Loading ${characterStatus.sourceLabel}...",
+                        text = characterStatus.progressMessage ?: "Loading ${characterStatus.sourceLabel}...",
                         color = Zero02Colors.TextPrimary,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium
@@ -314,6 +325,9 @@ fun CharacterStage(
                         lineHeight = 16.sp,
                         modifier = Modifier.weight(1f)
                     )
+                    TextButton(onClick = onRetryLoad) {
+                        Text("Retry", color = Zero02Colors.CyanGlow, fontSize = 12.sp)
+                    }
                     TextButton(onClick = onDismissError) {
                         Text("OK", color = Zero02Colors.TextPrimary, fontSize = 12.sp)
                     }

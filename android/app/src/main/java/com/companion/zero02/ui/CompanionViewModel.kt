@@ -28,6 +28,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -91,17 +92,28 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun refreshBackendData() {
-        val backendUrl = _uiState.value.settings.backendUrl
+        val backendUrl = CompanionApiClient.normalizeBackendUrl(_uiState.value.settings.backendUrl)
+        CompanionApiClient.validationError(backendUrl)?.let { err ->
+            _backendHealth.value = BackendHealth(
+                ok = false,
+                geminiConfigured = false,
+                characterGlbExists = false,
+                message = err
+            )
+            return
+        }
         viewModelScope.launch {
             val health = apiClient.checkHealth(backendUrl)
             _backendHealth.value = health
-            val voices = apiClient.fetchVoices(backendUrl)
-            val history = apiClient.fetchHistory(backendUrl, sessionId)
-            _uiState.update { current ->
-                current.copy(
-                    availableVoices = voices,
-                    chatMessages = if (current.chatMessages.isEmpty()) history else current.chatMessages
-                )
+            if (health.ok) {
+                val voices = apiClient.fetchVoices(backendUrl)
+                val history = apiClient.fetchHistory(backendUrl, sessionId)
+                _uiState.update { current ->
+                    current.copy(
+                        availableVoices = voices,
+                        chatMessages = if (current.chatMessages.isEmpty()) history else current.chatMessages
+                    )
+                }
             }
         }
     }
@@ -213,6 +225,19 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
     fun clearCustomGlb() {
         settingsStore.saveCustomGlbUri(null)
         _customGlbUri.value = null
+        _customGlbReloadToken.value += 1
+    }
+
+    fun retryCharacterLoad() {
+        _uiState.update {
+            it.copy(
+                characterStatus = it.characterStatus.copy(
+                    isLoading = true,
+                    progressMessage = "Retrying...",
+                    errorMessage = null
+                )
+            )
+        }
         _customGlbReloadToken.value += 1
     }
 
@@ -412,16 +437,43 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun sendChatMessage(rawText: String) {
+    fun retryMessage(messageId: String) {
+        if (_uiState.value.isChatGenerating) return
+        val target = _uiState.value.chatMessages.firstOrNull { it.id == messageId && it.isUser } ?: return
+        sendChatMessage(target.text, replacingMessageId = messageId)
+    }
+
+    fun sendChatMessage(rawText: String, replacingMessageId: String? = null) {
         val message = rawText.trim()
         if (message.isEmpty() || _uiState.value.isChatGenerating) return
 
+        val settings = _uiState.value.settings
+        val normalizedUrl = CompanionApiClient.normalizeBackendUrl(settings.backendUrl)
+        val urlError = CompanionApiClient.validationError(normalizedUrl)
+        if (urlError != null) {
+            _uiState.update { state ->
+                val marked = if (replacingMessageId != null) {
+                    state.chatMessages.map { if (it.id == replacingMessageId) it.copy(isFailed = true) else it }
+                } else {
+                    state.chatMessages
+                }
+                state.copy(
+                    chatMessages = marked,
+                    isChatGenerating = false,
+                    chatError = urlError
+                )
+            }
+            return
+        }
+
         val now = System.currentTimeMillis()
+        val userMsgId = replacingMessageId ?: "u-$now"
         val userMsg = ChatMessage(
-            id = "u-$now",
+            id = userMsgId,
             isUser = true,
             text = message,
             timestampMillis = now,
+            isFailed = false,
             source = "text"
         )
         val assistantId = "a-$now"
@@ -434,97 +486,140 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
             source = "text"
         )
 
-        _uiState.update {
-            it.copy(
-                chatMessages = it.chatMessages + userMsg + pendingAiMsg,
+        _uiState.update { state ->
+            val baseList = when {
+                replacingMessageId != null ->
+                    state.chatMessages.filterNot { it.id == replacingMessageId }
+                // Avoid stacking duplicate failed copies of the exact same text
+                state.chatMessages.lastOrNull()?.let { it.isUser && it.isFailed && it.text == message } == true ->
+                    state.chatMessages.dropLast(1)
+                else -> state.chatMessages
+            }
+            state.copy(
+                chatMessages = baseList + userMsg + pendingAiMsg,
                 isChatGenerating = true,
                 chatError = null
             )
         }
 
-        val settings = _uiState.value.settings
         val screenFrame = if (_uiState.value.isScreenSharing) {
             ScreenShareBus.latestFrameBase64.value
         } else {
             null
         }
 
-        chatJob?.cancel()
-        chatJob = viewModelScope.launch {
-            apiClient.streamChat(
-                baseUrl = settings.backendUrl,
-                sessionId = sessionId,
-                message = message,
-                persona = settings.personaInstruction,
-                screenFrameBase64 = screenFrame
-            ).collect { event ->
-                when (event) {
-                    is ChatStreamEvent.Delta -> {
-                        textTalkPulseJob?.cancel()
-                        textTalkPulseJob = viewModelScope.launch {
-                            delay(350L)
-                            if (_uiState.value.voiceState != VoiceCallState.SPEAKING) {
-                                _uiState.update { it.copy(isTalking = false) }
+        fun failStream(errorMessage: String) {
+            textTalkPulseJob?.cancel()
+            _uiState.update { state ->
+                val hasAssistantText = state.chatMessages.any { it.id == assistantId && it.text.isNotBlank() }
+                state.copy(
+                    isChatGenerating = false,
+                    isTalking = state.voiceState == VoiceCallState.SPEAKING,
+                    chatError = errorMessage,
+                    chatMessages = state.chatMessages
+                        .filterNot { it.id == assistantId && it.text.isBlank() }
+                        .map { msg ->
+                            when {
+                                msg.id == assistantId -> msg.copy(isStreaming = false)
+                                msg.id == userMsgId && !hasAssistantText -> msg.copy(isFailed = true)
+                                else -> msg
                             }
                         }
-                        _uiState.update { state ->
-                            state.copy(
-                                isTalking = true,
-                                chatMessages = state.chatMessages.map { msg ->
-                                    if (msg.id == assistantId) {
-                                        msg.copy(text = msg.text + event.text)
-                                    } else {
-                                        msg
-                                    }
+                )
+            }
+        }
+
+        chatJob?.cancel()
+        chatJob = viewModelScope.launch {
+            var completed = false
+            try {
+                apiClient.streamChat(
+                    baseUrl = normalizedUrl,
+                    sessionId = sessionId,
+                    message = message,
+                    persona = settings.personaInstruction,
+                    screenFrameBase64 = screenFrame
+                ).catch { err ->
+                    completed = true
+                    failStream(CompanionApiClient.friendlyConnectionError(normalizedUrl, err))
+                }.collect { event ->
+                    when (event) {
+                        is ChatStreamEvent.Delta -> {
+                            textTalkPulseJob?.cancel()
+                            textTalkPulseJob = viewModelScope.launch {
+                                delay(350L)
+                                if (_uiState.value.voiceState != VoiceCallState.SPEAKING) {
+                                    _uiState.update { it.copy(isTalking = false) }
                                 }
+                            }
+                            _uiState.update { state ->
+                                state.copy(
+                                    isTalking = true,
+                                    chatMessages = state.chatMessages.map { msg ->
+                                        if (msg.id == assistantId) {
+                                            msg.copy(text = msg.text + event.text)
+                                        } else {
+                                            msg
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                        is ChatStreamEvent.Expression -> {
+                            selectExpression(
+                                expression = event.expression,
+                                autoSettle = false,
+                                moodOverride = event.mood ?: moodForExpression(event.expression)
                             )
                         }
+                        is ChatStreamEvent.Done -> {
+                            completed = true
+                            textTalkPulseJob?.cancel()
+                            val currentText = _uiState.value.chatMessages
+                                .firstOrNull { it.id == assistantId }?.text.orEmpty()
+                            val resolvedText = currentText.ifBlank { event.fullText }
+                            if (resolvedText.isBlank()) {
+                                failStream("AI returned an empty response. Please try again.")
+                            } else {
+                                val finalExpr = event.expression ?: FacialExpression.NEUTRAL
+                                val finalMood = event.mood ?: moodForExpression(finalExpr, resolvedText)
+                                selectExpression(finalExpr, autoSettle = true, moodOverride = finalMood)
+                                _uiState.update { state ->
+                                    state.copy(
+                                        isChatGenerating = false,
+                                        isTalking = state.voiceState == VoiceCallState.SPEAKING,
+                                        currentMood = finalMood,
+                                        chatMessages = state.chatMessages.map { msg ->
+                                            if (msg.id == assistantId) {
+                                                msg.copy(
+                                                    text = resolvedText,
+                                                    isStreaming = false,
+                                                    timestampMillis = System.currentTimeMillis()
+                                                )
+                                            } else {
+                                                msg
+                                            }
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                        is ChatStreamEvent.Error -> {
+                            completed = true
+                            failStream(event.message)
+                        }
                     }
-                    is ChatStreamEvent.Expression -> {
-                        selectExpression(
-                            expression = event.expression,
-                            autoSettle = false,
-                            moodOverride = event.mood ?: moodForExpression(event.expression)
+                }
+            } finally {
+                if (!completed && _uiState.value.isChatGenerating) {
+                    _uiState.update { state ->
+                        state.copy(
+                            isChatGenerating = false,
+                            isTalking = state.voiceState == VoiceCallState.SPEAKING,
+                            chatMessages = state.chatMessages
+                                .filterNot { it.id == assistantId && it.text.isBlank() }
+                                .map { if (it.id == assistantId) it.copy(isStreaming = false) else it }
                         )
-                    }
-                    is ChatStreamEvent.Done -> {
-                        textTalkPulseJob?.cancel()
-                        val finalExpr = event.expression ?: FacialExpression.NEUTRAL
-                        val finalMood = event.mood ?: moodForExpression(finalExpr, event.fullText)
-                        selectExpression(finalExpr, autoSettle = true, moodOverride = finalMood)
-                        _uiState.update { state ->
-                            state.copy(
-                                isChatGenerating = false,
-                                isTalking = state.voiceState == VoiceCallState.SPEAKING,
-                                currentMood = finalMood,
-                                chatMessages = state.chatMessages.map { msg ->
-                                    if (msg.id == assistantId) {
-                                        msg.copy(
-                                            text = msg.text.ifBlank { event.fullText },
-                                            isStreaming = false,
-                                            timestampMillis = System.currentTimeMillis()
-                                        )
-                                    } else {
-                                        msg
-                                    }
-                                }
-                            )
-                        }
-                    }
-                    is ChatStreamEvent.Error -> {
-                        textTalkPulseJob?.cancel()
-                        _uiState.update { state ->
-                            state.copy(
-                                isChatGenerating = false,
-                                isTalking = state.voiceState == VoiceCallState.SPEAKING,
-                                chatError = event.message,
-                                chatMessages = state.chatMessages.filterNot {
-                                    it.id == assistantId && it.text.isBlank()
-                                }.map {
-                                    if (it.id == assistantId) it.copy(isStreaming = false) else it
-                                }
-                            )
-                        }
                     }
                 }
             }

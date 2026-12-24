@@ -202,6 +202,7 @@ class CompanionApiClient {
                 type: String?,
                 data: String
             ) {
+                if (finished) return
                 try {
                     val json = JSONObject(data)
                     when (json.optString("type")) {
@@ -244,7 +245,9 @@ class CompanionApiClient {
                         }
                     }
                 } catch (e: Exception) {
+                    finished = true
                     trySend(ChatStreamEvent.Error(e.message ?: "Malformed AI response."))
+                    close()
                 }
             }
 
@@ -262,9 +265,26 @@ class CompanionApiClient {
                 response: Response?
             ) {
                 if (!finished) {
+                    finished = true
                     val msg = when {
                         t != null -> friendlyConnectionError(clean, t)
-                        response != null -> "Backend error (HTTP ${response.code}). Check Backend URL in Settings."
+                        response != null -> {
+                            val bodyHint = try {
+                                val rawBody = response.body?.string().orEmpty().trim()
+                                if (rawBody.startsWith("{")) {
+                                    JSONObject(rawBody).optString("error").ifBlank { "" }
+                                } else {
+                                    ""
+                                }
+                            } catch (_: Exception) {
+                                ""
+                            }
+                            if (bodyHint.isNotBlank()) {
+                                "Backend error (HTTP ${response.code}): $bodyHint"
+                            } else {
+                                "Backend error (HTTP ${response.code}). Check Backend URL in Settings."
+                            }
+                        }
                         else -> "Unable to reach 002 backend. Check Backend URL in Settings."
                     }
                     trySend(ChatStreamEvent.Error(msg))
@@ -273,37 +293,167 @@ class CompanionApiClient {
             }
         }
 
-        val source = factory.newEventSource(request, listener)
-        awaitClose { source.cancel() }
+        val source = try {
+            factory.newEventSource(request, listener)
+        } catch (t: Throwable) {
+            trySend(ChatStreamEvent.Error(friendlyConnectionError(clean, t)))
+            close()
+            awaitClose {}
+            return@callbackFlow
+        }
+        awaitClose {
+            finished = true
+            source.cancel()
+        }
     }
 
     companion object {
+        const val MISSING_URL_ERROR =
+            "Backend URL is not configured. Open Settings and enter your deployed https:// URL or your PC's Wi-Fi IP (e.g., http://192.168.1.50:3000)."
+
         const val EMULATOR_LOOPBACK_ERROR =
-            "10.0.2.2 sirf Android Emulator ke liye hai. Real phone par Settings me live https:// backend URL daalo, ya PC ka real Wi-Fi IP number daalo (jaise http://192.168.1.50:3000 — 'x' mat likho)."
+            "10.0.2.2 only works inside the Android Emulator. On a real phone, enter your deployed https:// backend URL or your PC's Wi-Fi IPv4 (e.g., http://192.168.1.50:3000)."
+
+        const val LOCALHOST_ON_PHONE_ERROR =
+            "localhost / 127.0.0.1 points to this phone itself. Enter your deployed https:// backend URL or your PC's Wi-Fi IPv4 (e.g., http://192.168.1.50:3000)."
 
         const val PLACEHOLDER_HOST_ERROR =
-            "Aapne example URL copy kar diya hai ('x' ya 'your-app' invalid hai). Settings me live deployed https:// URL daalo, ya PC ke ipconfig se real numeric Wi-Fi IP daalo (jaise http://192.168.1.50:3000)."
+            "Placeholder URL detected (do not use 'x' or 'your-app'). Enter a deployed https:// URL or your PC's real numeric Wi-Fi IPv4 (e.g., http://192.168.1.50:3000)."
+
+        private val IPV4_ATTEMPT_REGEX = Regex("^[0-9.]+$")
+        private val IPV4_STRICT_REGEX = Regex("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$")
+
+        fun defaultBackendUrl(): String = if (isAndroidEmulator()) "http://10.0.2.2:3000" else ""
 
         fun isPlaceholderHost(normalizedUrl: String): Boolean {
             val lower = normalizedUrl.lowercase()
             return Regex("://\\d+\\.\\d+\\.\\d+\\.x(:|/|$)").containsMatchIn(lower) ||
                 Regex("://\\d+\\.\\d+\\.x\\.x(:|/|$)").containsMatchIn(lower) ||
                 lower.contains("your-server") ||
-                lower.contains("your-app.run.app")
+                lower.contains("your-app.run.app") ||
+                lower.contains("example.com")
         }
 
-        fun validationError(normalizedUrl: String): String? = when {
-            isEmulatorOnlyLoopbackOnPhysicalDevice(normalizedUrl) -> EMULATOR_LOOPBACK_ERROR
-            isPlaceholderHost(normalizedUrl) -> PLACEHOLDER_HOST_ERROR
-            else -> null
+        fun validationError(rawOrNormalizedUrl: String): String? {
+            val trimmed = rawOrNormalizedUrl.trim().trimEnd('/')
+            if (trimmed.isEmpty()) return MISSING_URL_ERROR
+            if (trimmed.any { it.isWhitespace() }) {
+                return "Backend URL cannot contain spaces. Check the URL in Settings."
+            }
+
+            val normalized = normalizeBackendUrl(trimmed)
+            if (!normalized.startsWith("http://", ignoreCase = true) &&
+                !normalized.startsWith("https://", ignoreCase = true)
+            ) {
+                return "Backend URL must start with http:// or https://."
+            }
+
+            if (isPlaceholderHost(normalized)) return PLACEHOLDER_HOST_ERROR
+
+            // Strictly parse authority/host/port before okhttp/URI quirks accept trailing dots
+            val afterScheme = normalized.substringAfter("://")
+            val authority = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
+            if (authority.isEmpty()) {
+                return "Invalid backend URL: missing server host or IP address."
+            }
+            if (authority.contains('@')) {
+                return "Invalid backend URL: do not include credentials in the URL."
+            }
+
+            val host: String
+            val portStr: String?
+            if (authority.startsWith("[")) {
+                val closeIdx = authority.indexOf(']')
+                if (closeIdx <= 1) {
+                    return "Invalid IPv6 address in Backend URL."
+                }
+                host = authority.substring(0, closeIdx + 1)
+                val rest = authority.substring(closeIdx + 1)
+                portStr = when {
+                    rest.isEmpty() -> null
+                    rest.startsWith(":") -> rest.substring(1)
+                    else -> return "Invalid backend URL format near '$rest'."
+                }
+            } else {
+                val colonIdx = authority.indexOf(':')
+                if (colonIdx != -1) {
+                    if (authority.indexOf(':', colonIdx + 1) != -1) {
+                        return "Invalid backend URL: too many ':' characters in host."
+                    }
+                    host = authority.substring(0, colonIdx)
+                    portStr = authority.substring(colonIdx + 1)
+                } else {
+                    host = authority
+                    portStr = null
+                }
+            }
+
+            if (host.isEmpty()) {
+                return "Invalid backend URL: missing server host or IP address."
+            }
+            if (host.startsWith(".") || host.endsWith(".") || host.contains("..")) {
+                return "Invalid host '$host': remove extra or trailing dots (e.g., http://192.168.1.50:3000)."
+            }
+
+            if (portStr != null) {
+                val portNum = portStr.toIntOrNull()
+                if (portNum == null || portNum !in 1..65535) {
+                    return "Invalid port '$portStr' in Backend URL. Use a number from 1 to 65535 (usually 3000)."
+                }
+            }
+
+            if (!host.startsWith("[") && IPV4_ATTEMPT_REGEX.matches(host)) {
+                val match = IPV4_STRICT_REGEX.matchEntire(host)
+                    ?: return "Invalid IP address '$host'. Enter 4 numbers from 0–255 (e.g., 192.168.1.50)."
+                for (i in 1..4) {
+                    val octet = match.groupValues[i].toIntOrNull()
+                    if (octet == null || octet !in 0..255) {
+                        return "Invalid IP address '$host': each number must be between 0 and 255."
+                    }
+                }
+            } else if (!host.startsWith("[")) {
+                val lowerHost = host.lowercase()
+                if (lowerHost != "localhost" && !lowerHost.contains('.')) {
+                    return "Invalid host '$host'. Enter a full domain (https://...) or IPv4 address (e.g., http://192.168.1.50:3000)."
+                }
+                val invalidLabel = host.split('.').any { label ->
+                    label.isEmpty() || label.startsWith("-") || label.endsWith("-") ||
+                        !Regex("^[A-Za-z0-9-]+$").matches(label)
+                }
+                if (invalidLabel) {
+                    return "Invalid domain name '$host' in Backend URL."
+                }
+            }
+
+            val parsed = try {
+                java.net.URI(normalized)
+            } catch (_: Exception) {
+                null
+            }
+            if (parsed == null || parsed.host.isNullOrBlank()) {
+                return "Invalid backend URL '$normalized'. Check the format in Settings."
+            }
+
+            val lowerHost = host.lowercase()
+            if (lowerHost == "10.0.2.2" && !isAndroidEmulator()) {
+                return EMULATOR_LOOPBACK_ERROR
+            }
+            if ((lowerHost == "localhost" || lowerHost == "127.0.0.1") && !isAndroidEmulator()) {
+                return LOCALHOST_ON_PHONE_ERROR
+            }
+
+            return null
         }
 
         fun normalizeBackendUrl(rawUrl: String): String {
             val trimmed = rawUrl.trim().trimEnd('/')
-            if (trimmed.isEmpty()) return "http://10.0.2.2:3000"
+            if (trimmed.isEmpty()) return ""
             if (trimmed.startsWith("http://", ignoreCase = true) ||
                 trimmed.startsWith("https://", ignoreCase = true)
             ) {
+                return trimmed
+            }
+            if (trimmed.contains("://")) {
                 return trimmed
             }
             val lower = trimmed.lowercase()
@@ -337,11 +487,11 @@ class CompanionApiClient {
             val raw = error.message.orEmpty()
             return when {
                 raw.contains("CLEARTEXT", ignoreCase = true) ->
-                    "HTTP blocked for $baseUrl. Use https:// or rebuild with debug network config."
+                    "HTTP blocked for $baseUrl. Use https:// or a debug APK build."
                 error is SocketTimeoutException || error is ConnectException ->
-                    "Cannot reach $baseUrl. Make sure the server is running and update Backend URL in Settings."
+                    "Cannot reach $baseUrl. Verify the backend server is running and update Backend URL in Settings."
                 error is UnknownHostException ->
-                    "Invalid backend host in $baseUrl. Check your internet or Backend URL in Settings."
+                    "Cannot resolve host in $baseUrl. Check your internet connection or Backend URL in Settings."
                 else -> raw.ifBlank { "Unable to reach $baseUrl. Check Backend URL in Settings." }
             }
         }

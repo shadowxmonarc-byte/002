@@ -117,6 +117,7 @@ fun ChatOverlay(
     isScreenSharing: Boolean,
     onSelectExpression: (FacialExpression) -> Unit,
     onSendMessage: (String) -> Unit,
+    onRetryMessage: (String) -> Unit = {},
     onClearHistory: () -> Unit,
     onToggleVoiceCall: () -> Unit,
     onToggleScreenShare: () -> Unit,
@@ -353,7 +354,11 @@ fun ChatOverlay(
                                     modifier = Modifier.weight(1f)
                                 )
                                 if (chatError.contains("Settings", ignoreCase = true) ||
+                                    chatError.contains("Backend", ignoreCase = true) ||
+                                    chatError.contains("URL", ignoreCase = true) ||
+                                    chatError.contains("host", ignoreCase = true) ||
                                     chatError.contains("10.0.2.2") ||
+                                    chatError.contains("localhost", ignoreCase = true) ||
                                     chatError.contains("Cannot reach", ignoreCase = true)
                                 ) {
                                     TextButton(onClick = onOpenSettings) {
@@ -405,7 +410,10 @@ fun ChatOverlay(
                             }
                         } else {
                             items(messages, key = { it.id }) { msg ->
-                                ChatMessageBubble(message = msg)
+                                ChatMessageBubble(
+                                    message = msg,
+                                    onRetry = { onRetryMessage(msg.id) }
+                                )
                             }
                         }
                     }
@@ -655,17 +663,20 @@ private fun ChatBottomNavItem(
 }
 
 @Composable
-private fun ChatMessageBubble(message: ChatMessage) {
+private fun ChatMessageBubble(
+    message: ChatMessage,
+    onRetry: () -> Unit = {}
+) {
     val alignment = if (message.isUser) Alignment.End else Alignment.Start
-    val bubbleColor = if (message.isUser) {
-        Color(0xAD6D28D9)
-    } else {
-        Color(0xB8111523)
+    val bubbleColor = when {
+        message.isUser && message.isFailed -> Color(0xCC4C1D24)
+        message.isUser -> Color(0xAD6D28D9)
+        else -> Color(0xB8111523)
     }
-    val borderColor = if (message.isUser) {
-        Color(0x55C4B5FD)
-    } else {
-        Color.White.copy(alpha = 0.14f)
+    val borderColor = when {
+        message.isUser && message.isFailed -> Zero02Colors.RoseAccent.copy(alpha = 0.7f)
+        message.isUser -> Color(0x55C4B5FD)
+        else -> Color.White.copy(alpha = 0.14f)
     }
 
     Column(
@@ -673,7 +684,9 @@ private fun ChatMessageBubble(message: ChatMessage) {
         horizontalAlignment = alignment
     ) {
         Surface(
-            modifier = Modifier.widthIn(max = 285.dp),
+            modifier = Modifier
+                .widthIn(max = 285.dp)
+                .then(if (message.isFailed && message.isUser) Modifier.clickable { onRetry() } else Modifier),
             shape = RoundedCornerShape(
                 topStart = 18.dp,
                 topEnd = 18.dp,
@@ -701,7 +714,14 @@ private fun ChatMessageBubble(message: ChatMessage) {
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (message.source == "voice") {
+                    if (message.isFailed && message.isUser) {
+                        Text(
+                            text = "Not sent · Tap to retry",
+                            fontSize = 10.sp,
+                            color = Color(0xFFFECDD3),
+                            fontWeight = FontWeight.Medium
+                        )
+                    } else if (message.source == "voice") {
                         Text(
                             text = "Voice ·",
                             fontSize = 10.sp,

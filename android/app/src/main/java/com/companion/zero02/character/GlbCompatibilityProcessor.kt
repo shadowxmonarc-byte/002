@@ -1,5 +1,6 @@
 package com.companion.zero02.character
 
+import android.app.ActivityManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -21,8 +22,8 @@ import kotlin.math.max
  * 1. Splits skins exceeding Filament's 256-bone limit (e.g., 878-joint Rigify
  *    skeletons where individual meshes reference <= 200 joints) into compact
  *    skins of <= 200 joints each, remapping JOINTS_0 and slicing IBMs.
- * 2. Caps embedded PNG/JPEG textures at 2048px max dimension to prevent
- *    native/GPU OOM aborts when loading multiple 4K textures on mobile.
+ * 2. Caps embedded PNG/JPEG textures at 1024px (low/mid-RAM) or 2048px max dimension
+ *    to prevent native/GPU OOM aborts and speed up loading on mobile.
  * 3. Caches the adapted GLB in app cacheDir for instant subsequent launches.
  */
 object GlbCompatibilityProcessor {
@@ -33,20 +34,55 @@ object GlbCompatibilityProcessor {
     private const val CHUNK_BIN = 0x004E4942  // "BIN\0"
 
     private const val MAX_SKIN_BONES = 200
-    private const val MAX_TEXTURE_DIM = 2048
-    private const val CACHE_VERSION = "v3"
+    private const val CACHE_VERSION = "v4"
+    private const val MAX_CACHED_BV_BYTES = 12 * 1024 * 1024
 
-    fun loadAssetAsCompatibleGlbBuffer(context: Context, assetPath: String): ByteBuffer {
+    private fun resolveMaxTextureDim(context: Context): Int {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        return if (am == null || am.isLowRamDevice || am.memoryClass <= 256) 1024 else 2048
+    }
+
+    fun loadAssetAsCompatibleGlbBuffer(
+        context: Context,
+        assetPath: String,
+        onProgress: (String) -> Unit = {},
+        isCancelled: () -> Boolean = { false }
+    ): ByteBuffer {
+        val maxTexDim = resolveMaxTextureDim(context)
+        // Fast path: check cached adapted GLB by asset file descriptor length BEFORE copying 65MB
+        val fdLength = try {
+            context.assets.openFd(assetPath).use { it.length }
+        } catch (_: Exception) {
+            -1L
+        }
+        if (fdLength > 20L) {
+            val fastSig = "${assetPath.replace('/', '_')}_${fdLength}_$maxTexDim"
+            val cachedFast = findValidCachedFile(context, fastSig)
+            if (cachedFast != null) {
+                onProgress("Loading cached 3D model...")
+                return readFileToDirectBuffer(cachedFast)
+            }
+        }
+
+        if (isCancelled()) throw java.util.concurrent.CancellationException("GLB load cancelled")
+        onProgress("Preparing $assetPath...")
         val rawFile = materializeAssetToTempFile(context, assetPath)
-        val sig = "${assetPath.replace('/', '_')}_${rawFile.length()}"
+        val sig = "${assetPath.replace('/', '_')}_${rawFile.length()}_$maxTexDim"
         return try {
-            processFileWithCache(context, rawFile, sig)
+            processFileWithCache(context, rawFile, sig, maxTexDim, onProgress, isCancelled)
         } finally {
             rawFile.delete()
         }
     }
 
-    fun loadUriAsCompatibleGlbBuffer(context: Context, uri: Uri): ByteBuffer {
+    fun loadUriAsCompatibleGlbBuffer(
+        context: Context,
+        uri: Uri,
+        onProgress: (String) -> Unit = {},
+        isCancelled: () -> Boolean = { false }
+    ): ByteBuffer {
+        val maxTexDim = resolveMaxTextureDim(context)
+        onProgress("Reading selected GLB file...")
         val tempIn = File.createTempFile("zero02_uri_", ".glb", context.cacheDir)
         return try {
             context.contentResolver.openInputStream(uri)?.use { input ->
@@ -57,11 +93,19 @@ object GlbCompatibilityProcessor {
             if (tempIn.length() < 20L) {
                 throw IllegalArgumentException("Selected file is empty or not a valid .glb model.")
             }
-            val sig = "uri_${uri.toString().hashCode()}_${tempIn.length()}"
-            processFileWithCache(context, tempIn, sig)
+            if (isCancelled()) throw java.util.concurrent.CancellationException("GLB load cancelled")
+            val sig = "uri_${uri.toString().hashCode()}_${tempIn.length()}_$maxTexDim"
+            processFileWithCache(context, tempIn, sig, maxTexDim, onProgress, isCancelled)
         } finally {
             tempIn.delete()
         }
+    }
+
+    private fun findValidCachedFile(context: Context, signature: String): File? {
+        val cacheDir = File(context.cacheDir, "glb_compat_cache")
+        val safeName = signature.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val cachedFile = File(cacheDir, "${CACHE_VERSION}_$safeName.glb")
+        return if (cachedFile.exists() && cachedFile.length() > 20L) cachedFile else null
     }
 
     private fun materializeAssetToTempFile(context: Context, assetPath: String): File {
@@ -79,12 +123,20 @@ object GlbCompatibilityProcessor {
         }
     }
 
-    private fun processFileWithCache(context: Context, sourceFile: File, signature: String): ByteBuffer {
+    private fun processFileWithCache(
+        context: Context,
+        sourceFile: File,
+        signature: String,
+        maxTexDim: Int,
+        onProgress: (String) -> Unit,
+        isCancelled: () -> Boolean
+    ): ByteBuffer {
         val cacheDir = File(context.cacheDir, "glb_compat_cache").apply { mkdirs() }
         val safeName = signature.replace(Regex("[^A-Za-z0-9._-]"), "_")
         val cachedFile = File(cacheDir, "${CACHE_VERSION}_$safeName.glb")
 
         if (cachedFile.exists() && cachedFile.length() > 20L) {
+            onProgress("Loading cached 3D model...")
             return readFileToDirectBuffer(cachedFile)
         }
 
@@ -97,16 +149,19 @@ object GlbCompatibilityProcessor {
 
         val tmpOut = File(cacheDir, "${CACHE_VERSION}_$safeName.tmp")
         return try {
-            val wroteAdapted = adaptGlbFileIfNeeded(sourceFile, tmpOut)
+            val wroteAdapted = adaptGlbFileIfNeeded(sourceFile, tmpOut, maxTexDim, onProgress, isCancelled)
+            if (isCancelled()) throw java.util.concurrent.CancellationException("GLB load cancelled")
             if (wroteAdapted) {
                 if (cachedFile.exists()) cachedFile.delete()
                 if (!tmpOut.renameTo(cachedFile)) {
                     tmpOut.copyTo(cachedFile, overwrite = true)
                     tmpOut.delete()
                 }
+                onProgress("Opening optimized 3D model...")
                 readFileToDirectBuffer(cachedFile)
             } else {
                 tmpOut.delete()
+                onProgress("Opening 3D model...")
                 readFileToDirectBuffer(sourceFile)
             }
         } catch (t: Throwable) {
@@ -115,7 +170,13 @@ object GlbCompatibilityProcessor {
         }
     }
 
-    private fun adaptGlbFileIfNeeded(inputFile: File, outputFile: File): Boolean {
+    private fun adaptGlbFileIfNeeded(
+        inputFile: File,
+        outputFile: File,
+        maxTexDim: Int,
+        onProgress: (String) -> Unit,
+        isCancelled: () -> Boolean
+    ): Boolean {
         RandomAccessFile(inputFile, "r").use { raf ->
             val fileLen = raf.length()
             if (fileLen < 20L) throw IllegalArgumentException("GLB file is too small.")
@@ -127,7 +188,7 @@ object GlbCompatibilityProcessor {
             val version = hb.int
             val declaredLen = hb.int.toLong() and 0xFFFFFFFFL
             if (magic != GLB_MAGIC || version != GLB_VERSION) {
-                throw IllegalArgumentException("Invalid GLB header.")
+                throw IllegalArgumentException("Invalid GLB header (not a binary glTF 2.0 file).")
             }
             val limit = minOf(fileLen, declaredLen)
 
@@ -170,7 +231,7 @@ object GlbCompatibilityProcessor {
                 (skins.getJSONObject(idx).optJSONArray("joints")?.length() ?: 0) > 255
             }
 
-            val downscaledImages = findOversizedImages(raf, binOffset, binLength, root)
+            val downscaledImages = findOversizedImages(raf, binOffset, binLength, root, maxTexDim, onProgress, isCancelled)
             if (!needsSkinSplit && downscaledImages.isEmpty()) {
                 return false
             }
@@ -178,11 +239,24 @@ object GlbCompatibilityProcessor {
             val bufferViews = root.optJSONArray("bufferViews") ?: JSONArray().also { root.put("bufferViews", it) }
             val accessors = root.optJSONArray("accessors") ?: JSONArray().also { root.put("accessors", it) }
 
+            // Snapshot original bufferView offsets/strides/lengths BEFORE mutating bufferViews
+            val origBvOffsets = IntArray(bufferViews.length()) { i ->
+                bufferViews.getJSONObject(i).optInt("byteOffset", 0)
+            }
+            val origBvLengths = IntArray(bufferViews.length()) { i ->
+                bufferViews.getJSONObject(i).optInt("byteLength", 0)
+            }
+            val origBvStrides = IntArray(bufferViews.length()) { i ->
+                bufferViews.getJSONObject(i).optInt("byteStride", 0)
+            }
+
             val canRebuildDisjointBvs = bufferViewsDisjoint(bufferViews)
             val tmpBinFile = File.createTempFile("zero02_bin_", ".bin", outputFile.parentFile)
             try {
                 var binBytesWritten = 0L
                 FileOutputStream(tmpBinFile).use { binFos ->
+                    if (isCancelled()) throw java.util.concurrent.CancellationException("GLB load cancelled")
+                    onProgress("Rebuilding optimized model...")
                     if (canRebuildDisjointBvs && downscaledImages.isNotEmpty()) {
                         // Rebuild bufferViews sequentially to shrink BIN size after downscaling 4K textures
                         val imgByBv = downscaledImages.values.associateBy { it.bufferViewIndex }
@@ -199,8 +273,8 @@ object GlbCompatibilityProcessor {
                                 val imgObj = root.getJSONArray("images").getJSONObject(replacement.imageIndex)
                                 imgObj.put("mimeType", replacement.mimeType)
                             } else if (binOffset >= 0L) {
-                                val oldOff = bv.optInt("byteOffset", 0)
-                                val oldLen = bv.getInt("byteLength")
+                                val oldOff = origBvOffsets[bvIdx]
+                                val oldLen = origBvLengths[bvIdx]
                                 binBytesWritten += copyRangeFromRafToStream(raf, binOffset + oldOff, oldLen, binFos)
                                 bv.put("byteOffset", newOffset)
                             }
@@ -224,10 +298,24 @@ object GlbCompatibilityProcessor {
                     }
 
                     if (needsSkinSplit) {
+                        if (isCancelled()) throw java.util.concurrent.CancellationException("GLB load cancelled")
+                        onProgress("Splitting character skeleton...")
                         val skinExtra = ByteArrayOutputStream(256 * 1024)
                         val baseOff = padFileStreamTo4(binFos, binBytesWritten)
                         binBytesWritten = baseOff.toLong()
-                        splitOversizedSkins(raf, binOffset, root, bufferViews, accessors, skinExtra, baseOff)
+                        splitOversizedSkins(
+                            raf = raf,
+                            binOffset = binOffset,
+                            binLength = binLength,
+                            root = root,
+                            bufferViews = bufferViews,
+                            accessors = accessors,
+                            origBvOffsets = origBvOffsets,
+                            origBvLengths = origBvLengths,
+                            origBvStrides = origBvStrides,
+                            binOut = skinExtra,
+                            binBaseOffset = baseOff
+                        )
                         val extraBytes = skinExtra.toByteArray()
                         binFos.write(extraBytes)
                         binBytesWritten += extraBytes.size
@@ -292,14 +380,19 @@ object GlbCompatibilityProcessor {
         raf: RandomAccessFile,
         binOffset: Long,
         binLength: Int,
-        root: JSONObject
+        root: JSONObject,
+        maxTexDim: Int,
+        onProgress: (String) -> Unit,
+        isCancelled: () -> Boolean
     ): Map<Int, DownscaledImage> {
         if (binOffset < 0L || binLength <= 0) return emptyMap()
         val images = root.optJSONArray("images") ?: return emptyMap()
         val bufferViews = root.optJSONArray("bufferViews") ?: return emptyMap()
         val result = linkedMapOf<Int, DownscaledImage>()
+        val total = images.length()
 
-        for (i in 0 until images.length()) {
+        for (i in 0 until total) {
+            if (isCancelled()) throw java.util.concurrent.CancellationException("GLB load cancelled")
             val img = images.getJSONObject(i)
             if (!img.has("bufferView")) continue
             val bvIdx = img.getInt("bufferView")
@@ -316,12 +409,14 @@ object GlbCompatibilityProcessor {
             val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, boundsOpts)
             val maxDim = max(boundsOpts.outWidth, boundsOpts.outHeight)
-            if (maxDim <= MAX_TEXTURE_DIM || boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) {
+            if (maxDim <= maxTexDim || boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) {
                 continue
             }
 
+            onProgress("Optimizing texture ${i + 1}/$total...")
+
             var sampleSize = 1
-            while ((maxDim / sampleSize) > MAX_TEXTURE_DIM) {
+            while ((maxDim / sampleSize) > maxTexDim) {
                 sampleSize *= 2
             }
 
@@ -339,9 +434,9 @@ object GlbCompatibilityProcessor {
                 val useJpeg = origMime.contains("jpeg") || origMime.contains("jpg") || !bitmap.hasAlpha()
                 val out = ByteArrayOutputStream(max(64 * 1024, rawBytes.size / 4))
                 if (useJpeg) {
-                    bitmap.compress(Bitmap.CompressFormat.JPEG, 90, out)
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, 88, out)
                 } else {
-                    bitmap.compress(Bitmap.CompressFormat.PNG, 90, out)
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 85, out)
                 }
                 out.toByteArray() to (if (useJpeg) "image/jpeg" else "image/png")
             } catch (_: Throwable) {
@@ -369,15 +464,20 @@ object GlbCompatibilityProcessor {
     private fun splitOversizedSkins(
         raf: RandomAccessFile,
         binOffset: Long,
+        binLength: Int,
         root: JSONObject,
         bufferViews: JSONArray,
         accessors: JSONArray,
+        origBvOffsets: IntArray,
+        origBvLengths: IntArray,
+        origBvStrides: IntArray,
         binOut: ByteArrayOutputStream,
         binBaseOffset: Int
     ) {
         val origSkins = root.optJSONArray("skins") ?: return
         val nodes = root.optJSONArray("nodes") ?: return
         val meshes = root.optJSONArray("meshes") ?: return
+        val bvCache = HashMap<Int, ByteArray>()
 
         val nodesBySkin = mutableMapOf<Int, MutableList<Pair<Int, Int>>>()
         for (ni in 0 until nodes.length()) {
@@ -408,7 +508,18 @@ object GlbCompatibilityProcessor {
             val refs = nodesBySkin[skinIdx].orEmpty()
             val usages = refs.map { (ni, mi) ->
                 val meshObj = meshes.getJSONObject(mi)
-                val used = collectMeshJointIndices(raf, binOffset, meshObj, accessors, bufferViews, jointCount)
+                val used = collectMeshJointIndices(
+                    raf = raf,
+                    binOffset = binOffset,
+                    binLength = binLength,
+                    meshObj = meshObj,
+                    accessors = accessors,
+                    origBvOffsets = origBvOffsets,
+                    origBvLengths = origBvLengths,
+                    origBvStrides = origBvStrides,
+                    bvCache = bvCache,
+                    jointCount = jointCount
+                )
                 MeshSkinUsage(nodeIndex = ni, meshIndex = mi, usedJoints = used)
             }
 
@@ -420,7 +531,6 @@ object GlbCompatibilityProcessor {
             val bins = mutableListOf<SkinBin>()
             for (usage in usages.sortedByDescending { it.usedJoints.size }) {
                 if (usage.usedJoints.size > MAX_SKIN_BONES) {
-                    // Fallback chunking shouldn't happen on normal character meshes (<= 128 joints/mesh)
                     val capped = usage.usedJoints.take(MAX_SKIN_BONES).toMutableSet()
                     bins.add(SkinBin(capped, mutableListOf(usage)))
                     continue
@@ -468,8 +578,12 @@ object GlbCompatibilityProcessor {
                     val ibmBytes = sliceInverseBindMatrices(
                         raf = raf,
                         binOffset = binOffset,
+                        binLength = binLength,
                         ibmAccessor = accessors.getJSONObject(origIbmAccIdx),
-                        bufferViews = bufferViews,
+                        origBvOffsets = origBvOffsets,
+                        origBvLengths = origBvLengths,
+                        origBvStrides = origBvStrides,
+                        bvCache = bvCache,
                         selectedJoints = sortedJoints
                     )
                     val ibmOffset = binBaseOffset + padStreamTo4(binOut)
@@ -503,9 +617,14 @@ object GlbCompatibilityProcessor {
                         remapMeshJoinAttributes(
                             raf = raf,
                             binOffset = binOffset,
+                            binLength = binLength,
                             meshObj = meshes.getJSONObject(item.meshIndex),
                             accessors = accessors,
                             bufferViews = bufferViews,
+                            origBvOffsets = origBvOffsets,
+                            origBvLengths = origBvLengths,
+                            origBvStrides = origBvStrides,
+                            bvCache = bvCache,
                             localMap = localMap,
                             maxLocalJoint = (sortedJoints.size - 1).coerceAtLeast(0),
                             binOut = binOut,
@@ -519,12 +638,37 @@ object GlbCompatibilityProcessor {
         root.put("skins", newSkins)
     }
 
+    private fun readOriginalBufferView(
+        raf: RandomAccessFile,
+        binOffset: Long,
+        binLength: Int,
+        bvIdx: Int,
+        origBvOffsets: IntArray,
+        origBvLengths: IntArray,
+        bvCache: MutableMap<Int, ByteArray>
+    ): ByteArray? {
+        if (bvIdx !in origBvOffsets.indices) return null
+        bvCache[bvIdx]?.let { return it }
+        val len = origBvLengths[bvIdx]
+        val off = origBvOffsets[bvIdx]
+        if (len <= 0 || len > MAX_CACHED_BV_BYTES || off.toLong() + len > binLength) return null
+        val bytes = ByteArray(len)
+        raf.seek(binOffset + off)
+        raf.readFully(bytes)
+        bvCache[bvIdx] = bytes
+        return bytes
+    }
+
     private fun collectMeshJointIndices(
         raf: RandomAccessFile,
         binOffset: Long,
+        binLength: Int,
         meshObj: JSONObject,
         accessors: JSONArray,
-        bufferViews: JSONArray,
+        origBvOffsets: IntArray,
+        origBvLengths: IntArray,
+        origBvStrides: IntArray,
+        bvCache: MutableMap<Int, ByteArray>,
         jointCount: Int
     ): Set<Int> {
         if (binOffset < 0L) return emptySet()
@@ -538,24 +682,32 @@ object GlbCompatibilityProcessor {
 
             val acc = accessors.getJSONObject(jAccIdx)
             val bvIdx = acc.optInt("bufferView", -1)
-            if (bvIdx !in 0 until bufferViews.length()) continue
-            val bv = bufferViews.getJSONObject(bvIdx)
+            if (bvIdx !in origBvOffsets.indices) continue
 
             val count = acc.optInt("count", 0)
+            if (count <= 0) continue
             val compType = acc.optInt("componentType", 5121)
             val elemSize = if (compType == 5121) 4 else 8
-            val stride = max(elemSize, bv.optInt("byteStride", elemSize))
-            val startOff = binOffset + bv.optInt("byteOffset", 0) + acc.optInt("byteOffset", 0)
-
+            val stride = max(elemSize, origBvStrides[bvIdx])
+            val accOffset = acc.optInt("byteOffset", 0)
             val totalBytes = (count - 1).coerceAtLeast(0) * stride + elemSize
-            if (count <= 0) continue
-            val raw = ByteArray(totalBytes)
-            raf.seek(startOff)
-            raf.readFully(raw)
+
+            val cached = readOriginalBufferView(raf, binOffset, binLength, bvIdx, origBvOffsets, origBvLengths, bvCache)
+            val raw: ByteArray
+            val startInRaw: Int
+            if (cached != null && accOffset + totalBytes <= cached.size) {
+                raw = cached
+                startInRaw = accOffset
+            } else {
+                raw = ByteArray(totalBytes)
+                raf.seek(binOffset + origBvOffsets[bvIdx] + accOffset)
+                raf.readFully(raw)
+                startInRaw = 0
+            }
 
             val bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
             for (v in 0 until count) {
-                val base = v * stride
+                val base = startInRaw + v * stride
                 if (compType == 5121) {
                     for (k in 0 until 4) {
                         val j = raw[base + k].toInt() and 0xFF
@@ -575,20 +727,34 @@ object GlbCompatibilityProcessor {
     private fun sliceInverseBindMatrices(
         raf: RandomAccessFile,
         binOffset: Long,
+        binLength: Int,
         ibmAccessor: JSONObject,
-        bufferViews: JSONArray,
+        origBvOffsets: IntArray,
+        origBvLengths: IntArray,
+        origBvStrides: IntArray,
+        bvCache: MutableMap<Int, ByteArray>,
         selectedJoints: List<Int>
     ): ByteArray {
         val bvIdx = ibmAccessor.getInt("bufferView")
-        val bv = bufferViews.getJSONObject(bvIdx)
-        val startOff = binOffset + bv.optInt("byteOffset", 0) + ibmAccessor.optInt("byteOffset", 0)
-        val stride = max(64, bv.optInt("byteStride", 64))
+        val accOff = ibmAccessor.optInt("byteOffset", 0)
+        val stride = max(64, origBvStrides[bvIdx])
+        val cached = readOriginalBufferView(raf, binOffset, binLength, bvIdx, origBvOffsets, origBvLengths, bvCache)
         val out = ByteArray(selectedJoints.size * 64)
-        val tmp = ByteArray(64)
-        selectedJoints.forEachIndexed { i, origJ ->
-            raf.seek(startOff + origJ.toLong() * stride)
-            raf.readFully(tmp)
-            System.arraycopy(tmp, 0, out, i * 64, 64)
+        if (cached != null) {
+            selectedJoints.forEachIndexed { i, origJ ->
+                val srcPos = accOff + origJ * stride
+                if (srcPos >= 0 && srcPos + 64 <= cached.size) {
+                    System.arraycopy(cached, srcPos, out, i * 64, 64)
+                }
+            }
+        } else {
+            val startOff = binOffset + origBvOffsets[bvIdx] + accOff
+            val tmp = ByteArray(64)
+            selectedJoints.forEachIndexed { i, origJ ->
+                raf.seek(startOff + origJ.toLong() * stride)
+                raf.readFully(tmp)
+                System.arraycopy(tmp, 0, out, i * 64, 64)
+            }
         }
         return out
     }
@@ -596,9 +762,14 @@ object GlbCompatibilityProcessor {
     private fun remapMeshJoinAttributes(
         raf: RandomAccessFile,
         binOffset: Long,
+        binLength: Int,
         meshObj: JSONObject,
         accessors: JSONArray,
         bufferViews: JSONArray,
+        origBvOffsets: IntArray,
+        origBvLengths: IntArray,
+        origBvStrides: IntArray,
+        bvCache: MutableMap<Int, ByteArray>,
         localMap: IntArray,
         maxLocalJoint: Int,
         binOut: ByteArrayOutputStream,
@@ -614,25 +785,35 @@ object GlbCompatibilityProcessor {
 
             val acc = accessors.getJSONObject(jAccIdx)
             val bvIdx = acc.optInt("bufferView", -1)
-            if (bvIdx !in 0 until bufferViews.length()) continue
+            if (bvIdx !in origBvOffsets.indices) continue
             val bv = bufferViews.getJSONObject(bvIdx)
 
             val count = acc.optInt("count", 0)
             if (count <= 0) continue
             val compType = acc.optInt("componentType", 5121)
             val elemSize = if (compType == 5121) 4 else 8
-            val stride = max(elemSize, bv.optInt("byteStride", elemSize))
-            val startOff = binOffset + bv.optInt("byteOffset", 0) + acc.optInt("byteOffset", 0)
+            val stride = max(elemSize, origBvStrides[bvIdx])
+            val accOffset = acc.optInt("byteOffset", 0)
+            val totalBytes = (count - 1) * stride + elemSize
 
-            val raw = ByteArray((count - 1) * stride + elemSize)
-            raf.seek(startOff)
-            raf.readFully(raw)
+            val cached = readOriginalBufferView(raf, binOffset, binLength, bvIdx, origBvOffsets, origBvLengths, bvCache)
+            val raw: ByteArray
+            val startInRaw: Int
+            if (cached != null && accOffset + totalBytes <= cached.size) {
+                raw = cached
+                startInRaw = accOffset
+            } else {
+                raw = ByteArray(totalBytes)
+                raf.seek(binOffset + origBvOffsets[bvIdx] + accOffset)
+                raf.readFully(raw)
+                startInRaw = 0
+            }
 
             val bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
             val packedOut = ByteArray(count * 4)
 
             for (v in 0 until count) {
-                val base = v * stride
+                val base = startInRaw + v * stride
                 val dstBase = v * 4
                 if (compType == 5121) {
                     for (k in 0 until 4) {
@@ -734,8 +915,16 @@ object GlbCompatibilityProcessor {
     }
 
     private fun readFileToDirectBuffer(file: File): ByteBuffer {
-        val size = file.length().toInt()
-        val direct = ByteBuffer.allocateDirect(size).order(ByteOrder.nativeOrder())
+        val len = file.length()
+        if (len < 20L || len > Int.MAX_VALUE) {
+            throw IllegalStateException("Invalid GLB size (${len} bytes).")
+        }
+        val size = len.toInt()
+        val direct = try {
+            ByteBuffer.allocateDirect(size).order(ByteOrder.nativeOrder())
+        } catch (_: OutOfMemoryError) {
+            throw IllegalStateException("Not enough RAM on this device to load this ${size / (1024 * 1024)} MB 3D model.")
+        }
         file.inputStream().use { input ->
             val chunk = ByteArray(128 * 1024)
             var remaining = size
@@ -747,6 +936,9 @@ object GlbCompatibilityProcessor {
             }
         }
         direct.flip()
+        if (direct.remaining() != size) {
+            throw IllegalStateException("Incomplete read of GLB file (${direct.remaining()}/$size bytes).")
+        }
         return direct
     }
 }

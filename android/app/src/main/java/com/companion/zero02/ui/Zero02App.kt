@@ -123,6 +123,7 @@ fun Zero02App(
                 onAnimationsDiscovered = { viewModel.onAnimationsDiscovered(it) },
                 onAssetStatusChanged = { viewModel.onCharacterStatusChanged(it) },
                 onPickGlb = onLaunchGlbPicker,
+                onRetryLoad = { viewModel.retryCharacterLoad() },
                 onDismissError = { viewModel.dismissCharacterError() }
             )
 
@@ -153,6 +154,7 @@ fun Zero02App(
                     isScreenSharing = uiState.isScreenSharing,
                     onSelectExpression = { viewModel.selectExpression(it, autoSettle = false) },
                     onSendMessage = { viewModel.sendChatMessage(it) },
+                    onRetryMessage = { viewModel.retryMessage(it) },
                     onClearHistory = { viewModel.clearChatHistory() },
                     onToggleVoiceCall = {
                         when (uiState.voiceState) {
