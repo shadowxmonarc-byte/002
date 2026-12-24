@@ -1299,13 +1299,23 @@ export class GlbStageEngine {
       }
       if (!anyMouthVert) return;
 
+      const pos = geom?.getAttribute("position");
       const kept: number[] = [];
       let dropped = 0;
       for (let i = 0; i < index.count; i += 3) {
         const a = index.getX(i);
         const b = index.getX(i + 1);
         const c = index.getX(i + 2);
-        if (isMouthVert[a] && isMouthVert[b] && isMouthVert[c]) {
+        const mouthCount = isMouthVert[a] + isMouthVert[b] + isMouthVert[c];
+        let dropTri = mouthCount === 3;
+        if (!dropTri && mouthCount >= 2 && pos) {
+          const cx = (pos.getX(a) + pos.getX(b) + pos.getX(c)) / 3;
+          const cz = (pos.getZ(a) + pos.getZ(b) + pos.getZ(c)) / 3;
+          if (Math.abs(cx) < 0.06 && cz > 0.14) {
+            dropTri = true;
+          }
+        }
+        if (dropTri) {
           dropped += 1;
         } else {
           kept.push(a, b, c);
@@ -1892,11 +1902,13 @@ export class GlbStageEngine {
     if (!state) return;
     if (state.hasPos) {
       state.bone.position.sub(state.lastPosOffset);
+      state.lastPosOffset.set(0, 0, 0);
       state.hasPos = false;
     }
     if (state.hasQuat) {
       _tmpQuatA.copy(state.lastQuat).invert();
       state.bone.quaternion.multiply(_tmpQuatA);
+      state.lastQuat.identity();
       state.hasQuat = false;
     }
   }
@@ -1932,20 +1944,29 @@ export class GlbStageEngine {
       _tmpMat4.copy(parent.matrixWorld).invert();
       _vec3A.applyMatrix4(_tmpMat4);
       _vec3B.applyMatrix4(_tmpMat4);
-      state.lastPosOffset.copy(_vec3B).sub(_vec3A);
-      state.bone.position.add(state.lastPosOffset);
-      state.hasPos = true;
+      _vec3B.sub(_vec3A);
+      if (state.hasPos) {
+        state.lastPosOffset.add(_vec3B);
+      } else {
+        state.lastPosOffset.copy(_vec3B);
+        state.hasPos = true;
+      }
+      state.bone.position.add(_vec3B);
     }
 
     if (worldRotAxis && Math.abs(worldRotAngle) > 1e-5) {
       parent.getWorldQuaternion(_tmpQuatA);
       _tmpQuatB.setFromAxisAngle(worldRotAxis, worldRotAngle);
       _tmpQuatC.copy(_tmpQuatA).invert().multiply(_tmpQuatB).multiply(_tmpQuatA);
-      // Apply in parent-local basis BEFORE bone.quaternion: q' = localDelta * q, stored cleanly as right-multiplier
+      // Apply in parent-local basis BEFORE bone.quaternion: q' = localDelta * q, stored cumulatively as right-multiplier
       _tmpQuatA.copy(state.bone.quaternion).invert().multiply(_tmpQuatC).multiply(state.bone.quaternion);
-      state.lastQuat.copy(_tmpQuatA);
-      state.bone.quaternion.multiply(state.lastQuat);
-      state.hasQuat = true;
+      if (state.hasQuat) {
+        state.lastQuat.multiply(_tmpQuatA);
+      } else {
+        state.lastQuat.copy(_tmpQuatA);
+        state.hasQuat = true;
+      }
+      state.bone.quaternion.multiply(_tmpQuatA);
     }
   }
 
@@ -2031,25 +2052,35 @@ export class GlbStageEngine {
       }
     }
 
-    // 2) Subtle, refined anime facial bone offsets (Neutral = zero offsets except natural blink)
+    // 2) Refined, readable anime facial bone offsets (Neutral = zero offsets except natural blink)
     const unit = this.eyeDist;
 
-    // Jaw: controlled speech rotation + minimal surprised lip parting; zero forced jaw drop otherwise
-    const jawAngle = Math.max(this.smoothedLipLevel * 0.062, wSurprised * 0.025);
-    if (jawAngle > 0.002) {
-      if (this.jawBoneState) {
-        this.applyWorldDeltaToBone(this.jawBoneState, null, _faceRight, jawAngle);
-      } else {
-        _vec3C.copy(_faceUp).multiplyScalar(-jawAngle * 0.45 * unit);
-        for (const lip of this.lipBotBones) {
-          this.applyWorldDeltaToBone(lip, _vec3C, null, 0);
-        }
+    // Jaw + direct lip parting: jaw rotation alone barely separates lips on this rig, so pair gentle jaw with upper/lower lip bones
+    const jawAngle = Math.max(this.smoothedLipLevel * 0.048, wSurprised * 0.034, wExcited * 0.014);
+    if (jawAngle > 0.002 && this.jawBoneState) {
+      this.applyWorldDeltaToBone(this.jawBoneState, null, _faceRight, jawAngle);
+    }
+
+    const lipTopLift =
+      (Math.max(this.smoothedLipLevel * 0.022, wSurprised * 0.032, wExcited * 0.012)) * unit;
+    const lipBotDrop =
+      (Math.max(this.smoothedLipLevel * 0.032, wSurprised * 0.040, wExcited * 0.016)) * unit;
+    if (lipTopLift > 1e-5 && this.lipTopBones.length > 0) {
+      _vec3C.copy(_faceUp).multiplyScalar(lipTopLift);
+      for (const lip of this.lipTopBones) {
+        this.applyWorldDeltaToBone(lip, _vec3C, null, 0);
+      }
+    }
+    if (lipBotDrop > 1e-5 && this.lipBotBones.length > 0) {
+      _vec3C.copy(_faceUp).multiplyScalar(-lipBotDrop);
+      for (const lip of this.lipBotBones) {
+        this.applyWorldDeltaToBone(lip, _vec3C, null, 0);
       }
     }
 
-    // Gaze: subtle downward glance on Shy/Sad; avoid upward pitch so bottom iris geometry stays tucked inside eye socket
-    const eyePitch = wShy * 0.028 + wSad * 0.018;
-    const eyeYaw = wShy * 0.025;
+    // Gaze: subtle downward glance on Shy/Sad; zero upward pitch so bottom iris stays tucked inside eye socket
+    const eyePitch = wShy * 0.036 + wSad * 0.022;
+    const eyeYaw = wShy * 0.032;
     if (Math.abs(eyePitch) > 1e-4) {
       this.applyWorldDeltaToBone(this.eyeLeftState, null, _faceRight, eyePitch);
       this.applyWorldDeltaToBone(this.eyeRightState, null, _faceRight, eyePitch);
@@ -2059,18 +2090,18 @@ export class GlbStageEngine {
       this.applyWorldDeltaToBone(this.eyeRightState, null, _faceUp, eyeYaw);
     }
 
-    // Eyelids: natural blink + subtle upper-lid nuance; lower lid kept stationary so it never clips through Eye_001/Eye_002
-    const topLidPitch =
-      blinkAmount * 0.34 +
-      wShy * 0.045 +
-      wSad * 0.065 +
-      wAngry * 0.052 -
-      wSurprised * 0.048 -
-      wExcited * 0.036 +
-      wHappy * 0.016;
+    // Eyelids: natural blink + expressive upper-lid aperture; lower lid kept stationary so it never clips through Eye_001/Eye_002
+    const lidExprOffset =
+      wShy * 0.068 +
+      wSad * 0.095 +
+      wAngry * 0.088 -
+      wSurprised * 0.115 -
+      wExcited * 0.072 -
+      wHappy * 0.022;
+    const topLidPitch = lidExprOffset * (1 - blinkAmount * 0.85) + blinkAmount * 0.34;
     if (Math.abs(topLidPitch) > 1e-4 || wConfused > 0.01) {
       for (const lid of this.eyelidTopBones) {
-        const asym = wConfused > 0.01 ? (lid.sideSign > 0 ? -wConfused * 0.018 : wConfused * 0.02) : 0;
+        const asym = wConfused > 0.01 ? (lid.sideSign > 0 ? -wConfused * 0.038 : wConfused * 0.042) : 0;
         const angle = topLidPitch + asym;
         if (Math.abs(angle) > 1e-4) {
           this.applyWorldDeltaToBone(lid, null, _faceRight, angle);
@@ -2078,14 +2109,14 @@ export class GlbStageEngine {
       }
     }
 
-    // Eyebrows: delicate anime nuances, zero distortion
+    // Eyebrows: clear, readable anime arcs with zero extreme distortion
     const baseBrowY =
-      (wSurprised * 0.032 +
-        wExcited * 0.026 +
-        wHappy * 0.014 +
-        wShy * 0.008 -
-        wAngry * 0.022 -
-        wSad * 0.016) *
+      (wSurprised * 0.058 +
+        wExcited * 0.042 +
+        wHappy * 0.022 +
+        wShy * 0.012 -
+        wAngry * 0.036 -
+        wSad * 0.022) *
       unit;
     if (
       Math.abs(baseBrowY) > 1e-5 ||
@@ -2099,27 +2130,27 @@ export class GlbStageEngine {
         const isInner = /01/.test(lowerName);
         const isOuter = /03/.test(lowerName);
         const innerOffset = isInner
-          ? (wShy * 0.01 + wSad * 0.018 - wAngry * 0.016) * unit
+          ? (wShy * 0.018 + wSad * 0.034 - wAngry * 0.026) * unit
           : isOuter
-          ? -wSad * 0.01 * unit
+          ? -wSad * 0.018 * unit
           : 0;
-        const confusedOffset = brow.sideSign * wConfused * 0.022 * unit;
+        const confusedOffset = brow.sideSign * wConfused * 0.040 * unit;
         _vec3C.copy(_faceUp).multiplyScalar(baseBrowY + innerOffset + confusedOffset);
 
-        const symRoll = brow.sideSign * (wAngry * 0.105 - wSad * 0.085 - wShy * 0.055);
-        const asymRoll = wConfused * 0.055;
+        const symRoll = brow.sideSign * (wAngry * 0.16 - wSad * 0.14 - wShy * 0.075);
+        const asymRoll = wConfused * 0.095;
         this.applyWorldDeltaToBone(brow, _vec3C, _faceForward, symRoll + asymRoll);
       }
     }
 
-    // Lip corners: delicate small anime smiles, subtle soft sadness, no oversized stretching
+    // Lip corners: cute anime smiles, subtle soft sadness, slight narrowed corners on Surprised "o"
     const smileLift =
-      (wHappy * 0.022 + wExcited * 0.028 + wShy * 0.014 - wSad * 0.016 - wAngry * 0.012) * unit;
+      (wHappy * 0.030 + wExcited * 0.036 + wShy * 0.018 - wSad * 0.026 - wAngry * 0.018) * unit;
     const smileWide =
-      (wHappy * 0.014 + wExcited * 0.018 + wShy * 0.008 - wSurprised * 0.008) * unit;
+      (wHappy * 0.020 + wExcited * 0.024 + wShy * 0.010 - wSurprised * 0.018) * unit;
     if (Math.abs(smileLift) > 1e-5 || Math.abs(smileWide) > 1e-5 || wConfused > 0.01) {
       for (const corner of this.lipSmileBones) {
-        const asymConfused = corner.sideSign * wConfused * 0.006 * unit;
+        const asymConfused = corner.sideSign * wConfused * 0.012 * unit;
         _vec3C
           .copy(_faceUp)
           .multiplyScalar(smileLift + asymConfused)
@@ -2128,31 +2159,32 @@ export class GlbStageEngine {
       }
     }
 
-    // Head & neck posture: stable & poised (zero constant idle fidgeting in Neutral)
+    // Head posture: apply pitch, yaw, and roll all on head.x so head/face/hair/hat move rigidly together
+    // (In this rig head.x is NOT a child of neck.x; rotating neck.x independently tears lower jaw/dress vertices.)
     let headPitch =
-      -wHappy * 0.016 -
-      wExcited * 0.022 -
-      wSurprised * 0.028 +
-      wSad * 0.04 +
-      wAngry * 0.025 +
-      wShy * 0.042;
-    let headYaw = wShy * 0.05 - wAngry * 0.02 + wConfused * 0.025;
-    let headRoll = wHappy * 0.035 + wExcited * 0.028 - wShy * 0.035 + wConfused * 0.065;
+      -wHappy * 0.018 -
+      wExcited * 0.028 -
+      wSurprised * 0.032 +
+      wSad * 0.048 +
+      wAngry * 0.028 +
+      wShy * 0.046;
+    let headYaw = wShy * 0.055 - wAngry * 0.024 + wConfused * 0.032;
+    let headRoll = wHappy * 0.040 + wExcited * 0.032 - wShy * 0.040 + wConfused * 0.095;
 
     if (this.isSpeaking) {
-      headPitch += Math.sin(elapsed * 4.0) * 0.02 * this.smoothedLipLevel;
-      headYaw += Math.sin(elapsed * 1.9) * 0.016;
+      headPitch += Math.sin(elapsed * 4.0) * 0.018 * this.smoothedLipLevel;
+      headYaw += Math.sin(elapsed * 1.9) * 0.014;
     }
 
-    if (this.headBoneState && Math.abs(headPitch) > 1e-4) {
-      this.applyWorldDeltaToBone(this.headBoneState, null, _faceRight, headPitch);
-    }
-    if (this.neckBoneState) {
+    if (this.headBoneState) {
+      if (Math.abs(headPitch) > 1e-4) {
+        this.applyWorldDeltaToBone(this.headBoneState, null, _faceRight, headPitch);
+      }
       if (Math.abs(headYaw) > 1e-4) {
-        this.applyWorldDeltaToBone(this.neckBoneState, null, _worldUp, headYaw * 0.55);
+        this.applyWorldDeltaToBone(this.headBoneState, null, _worldUp, headYaw * 0.65);
       }
       if (Math.abs(headRoll) > 1e-4) {
-        this.applyWorldDeltaToBone(this.neckBoneState, null, _faceForward, headRoll * 0.65);
+        this.applyWorldDeltaToBone(this.headBoneState, null, _faceForward, headRoll * 0.72);
       }
     }
 

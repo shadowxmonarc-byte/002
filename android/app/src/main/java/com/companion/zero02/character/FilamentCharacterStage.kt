@@ -5,6 +5,10 @@ import android.content.Context
 import android.net.Uri
 import android.opengl.Matrix
 import android.view.Choreographer
+import android.view.GestureDetector
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.Surface
 import android.view.TextureView
 import com.companion.zero02.data.AnimationTrack
 import com.companion.zero02.data.CharacterAssetStatus
@@ -13,34 +17,50 @@ import com.companion.zero02.data.FacialExpression
 import com.companion.zero02.data.RenderQualityPreset
 import com.companion.zero02.data.VoiceCallState
 import com.google.android.filament.Box
+import com.google.android.filament.Camera
+import com.google.android.filament.Engine
 import com.google.android.filament.EntityManager
-import com.google.android.filament.View
 import com.google.android.filament.IndirectLight
 import com.google.android.filament.LightManager
+import com.google.android.filament.Renderer
+import com.google.android.filament.Scene
 import com.google.android.filament.Skybox
+import com.google.android.filament.SwapChain
+import com.google.android.filament.View
+import com.google.android.filament.Viewport
+import com.google.android.filament.android.DisplayHelper
+import com.google.android.filament.android.UiHelper
+import com.google.android.filament.gltfio.AssetLoader
 import com.google.android.filament.gltfio.FilamentAsset
-import com.google.android.filament.utils.ModelViewer
+import com.google.android.filament.gltfio.ResourceLoader
+import com.google.android.filament.gltfio.UbershaderProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
 import java.io.FileNotFoundException
 import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.hypot
+import kotlin.math.sin
 
 /**
- * Google Filament 3D stage controller that loads the supplied GLB without altering
- * original materials, textures, skeleton, or animations, drives idle / speaking /
- * manual animations + lip-sync morph weights, dynamically adapts lighting/background
+ * Direct Google Filament 3D stage controller with explicit Engine / UiHelper / SwapChain
+ * and gltfio ResourceLoader lifecycle management (replacing ModelViewer's implicit
+ * detach-destroys-engine behavior).
+ *
+ * Loads 002_character.glb via GlbCompatibilityProcessor (splitting >255-bone skins and
+ * capping >2K textures in cache without modifying the bundled asset), drives idle /
+ * speaking / manual animations + subtle facial expressions, adapts lighting/background
  * to conversation mood, and smoothly frames 002 for Stage vs Chat mode.
  */
 class FilamentCharacterStage(
     private val context: Context,
     private val textureView: TextureView,
     private val onAnimationsDiscovered: (List<AnimationTrack>) -> Unit,
-    private val onAssetStatusChanged: (CharacterAssetStatus) -> Unit
+    private val onAssetStatusChanged: (CharacterAssetStatus) -> Unit,
+    private val onStageStep: (String) -> Unit = {},
+    private val onFirstCharacterFrameRendered: () -> Unit = {}
 ) {
     private data class MoodLightingSpec(
         val skyR: Float,
@@ -73,13 +93,35 @@ class FilamentCharacterStage(
         val isNamedDome: Boolean
     )
 
-    private val modelViewer = ModelViewer(textureView)
-    private val expressionController = FacialExpressionController()
+    private val engine: Engine = Engine.create()
+    private val renderer: Renderer = engine.createRenderer()
+    private val scene: Scene = engine.createScene()
+    private val view: View = engine.createView()
+    private val cameraEntity: Int = EntityManager.get().create()
+    private val camera: Camera = engine.createCamera(cameraEntity)
 
+    private val materialProvider = UbershaderProvider(engine)
+    private val assetLoader = AssetLoader(engine, materialProvider, EntityManager.get())
+    private val resourceLoader = ResourceLoader(engine, true)
+
+    private val uiHelper = UiHelper(UiHelper.ContextErrorPolicy.DONT_CHECK)
+    private val displayHelper = DisplayHelper(context)
+    private var swapChain: SwapChain? = null
+    private var isDisplayAttached = false
+
+    private val expressionController = FacialExpressionController()
     private val choreographer = Choreographer.getInstance()
+
     private var isRunning = false
+    private var isDestroyed = false
     private var startTimeNanos = 0L
     private var lastFrameNanos = 0L
+
+    private var currentAsset: FilamentAsset? = null
+    private var activeGlbBuffer: ByteBuffer? = null
+    private var assetResourcesReady = false
+    private var assetEntitiesAdded = false
+    private var reportedFirstFrame = false
 
     private var keyLightEntity = 0
     private var fillLightEntity = 0
@@ -97,6 +139,12 @@ class FilamentCharacterStage(
     private var speakingAnimIndex = 1
     private var manualOverride = false
     private var selectedAnimIndex = 0
+
+    // Orbital touch camera parameters (safe pure-Kotlin state, no native Manipulator JNI)
+    private var orbitYawDeg = 0f
+    private var orbitPitchDeg = 2f
+    private var orbitDistance = 3.65f
+    private var isPinching = false
 
     // Character bounds (isolated from oversized sky/backdrop dome meshes)
     private val envDomeEntities = mutableListOf<Int>()
@@ -137,8 +185,75 @@ class FilamentCharacterStage(
     private var curRimInt = 42_000f
 
     init {
+        configureSurfaceAndRenderer()
         configureStudioLighting()
         configureTouchInteraction()
+    }
+
+    private fun configureSurfaceAndRenderer() {
+        view.scene = scene
+        view.camera = camera
+        camera.setExposure(16.0f, 1.0f / 125.0f, 100.0f)
+
+        renderer.clearOptions = renderer.clearOptions.apply {
+            clear = true
+        }
+
+        uiHelper.isOpaque = true
+        uiHelper.renderCallback = object : UiHelper.RendererCallback {
+            override fun onNativeWindowChanged(surface: Surface) {
+                if (isDestroyed) return
+                swapChain?.let {
+                    engine.destroySwapChain(it)
+                    swapChain = null
+                }
+                swapChain = engine.createSwapChain(surface)
+                val display = textureView.display
+                if (display != null) {
+                    if (isDisplayAttached) {
+                        displayHelper.detach()
+                    }
+                    displayHelper.attach(renderer, display)
+                    isDisplayAttached = true
+                }
+            }
+
+            override fun onDetachedFromSurface() {
+                if (isDisplayAttached) {
+                    displayHelper.detach()
+                    isDisplayAttached = false
+                }
+                swapChain?.let {
+                    engine.destroySwapChain(it)
+                    engine.flushAndWait()
+                    swapChain = null
+                }
+            }
+
+            override fun onResized(width: Int, height: Int) {
+                if (isDestroyed || width <= 0 || height <= 0) return
+                view.viewport = Viewport(0, 0, width, height)
+                val aspect = width.toDouble() / height.toDouble()
+                camera.setProjection(45.0, aspect, 0.1, 100.0, Camera.Fov.VERTICAL)
+            }
+        }
+        uiHelper.attachTo(textureView)
+        updateCameraLookAt()
+    }
+
+    private fun updateCameraLookAt() {
+        val yawRad = Math.toRadians(orbitYawDeg.toDouble())
+        val pitchRad = Math.toRadians(orbitPitchDeg.toDouble())
+        val d = orbitDistance.toDouble()
+        val cosP = cos(pitchRad)
+        val eyeX = d * cosP * sin(yawRad)
+        val eyeY = d * sin(pitchRad)
+        val eyeZ = d * cosP * cos(yawRad)
+        camera.lookAt(
+            eyeX, eyeY, eyeZ,
+            0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0
+        )
     }
 
     private fun moodSpec(mood: ConversationMood): MoodLightingSpec = when (mood) {
@@ -193,9 +308,6 @@ class FilamentCharacterStage(
     }
 
     private fun configureStudioLighting() {
-        val engine = modelViewer.engine
-        val scene = modelViewer.scene
-        val view = modelViewer.view
         view.isPostProcessingEnabled = false
         view.setShadowingEnabled(false)
         view.antiAliasing = View.AntiAliasing.NONE
@@ -252,14 +364,64 @@ class FilamentCharacterStage(
 
     @SuppressLint("ClickableViewAccessibility")
     private fun configureTouchInteraction() {
+        val gestureDetector = GestureDetector(
+            context,
+            object : GestureDetector.SimpleOnGestureListener() {
+                override fun onDown(e: MotionEvent): Boolean = true
+
+                override fun onScroll(
+                    e1: MotionEvent?,
+                    e2: MotionEvent,
+                    distanceX: Float,
+                    distanceY: Float
+                ): Boolean {
+                    if (isPinching || isDestroyed) return false
+                    orbitYawDeg = (orbitYawDeg - distanceX * 0.22f).coerceIn(-160f, 160f)
+                    orbitPitchDeg = (orbitPitchDeg + distanceY * 0.16f).coerceIn(-28f, 32f)
+                    return true
+                }
+
+                override fun onDoubleTap(e: MotionEvent): Boolean {
+                    orbitYawDeg = 0f
+                    orbitPitchDeg = 2f
+                    orbitDistance = 3.65f
+                    return true
+                }
+            }
+        )
+
+        val scaleDetector = ScaleGestureDetector(
+            context,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                    isPinching = true
+                    return true
+                }
+
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    val factor = detector.scaleFactor.takeIf { it.isFinite() && it > 0.2f } ?: 1f
+                    orbitDistance = (orbitDistance / factor).coerceIn(1.65f, 6.25f)
+                    return true
+                }
+
+                override fun onScaleEnd(detector: ScaleGestureDetector) {
+                    isPinching = false
+                }
+            }
+        )
+
         textureView.setOnTouchListener { _, event ->
-            modelViewer.onTouchEvent(event)
+            if (!isDestroyed) {
+                scaleDetector.onTouchEvent(event)
+                gestureDetector.onTouchEvent(event)
+            }
             true
         }
     }
 
     fun applyQualityPreset(preset: RenderQualityPreset) {
-        modelViewer.view.setShadowingEnabled(preset == RenderQualityPreset.HIGH_FIDELITY)
+        if (isDestroyed) return
+        view.setShadowingEnabled(preset == RenderQualityPreset.HIGH_FIDELITY)
     }
 
     fun updatePlaybackState(
@@ -274,6 +436,7 @@ class FilamentCharacterStage(
         manualOverride: Boolean,
         selectedIndex: Int
     ) {
+        if (isDestroyed) return
         this.voiceState = voiceState
         this.audioLevel = audioLevel
         this.currentExpression = expression
@@ -289,15 +452,25 @@ class FilamentCharacterStage(
 
     suspend fun loadBundledCharacter() {
         val label = "assets/002_character.glb"
+        if (isDestroyed) return
         try {
+            onStageStep("GLB_PREPARE")
             val buffer = withContext(Dispatchers.IO) {
                 try {
-                    readAssetToDirectBuffer("002_character.glb")
+                    GlbCompatibilityProcessor.loadAssetAsCompatibleGlbBuffer(
+                        context,
+                        "002_character.glb"
+                    )
                 } catch (_: FileNotFoundException) {
-                    readAssetToDirectBuffer("models/character.glb")
+                    GlbCompatibilityProcessor.loadAssetAsCompatibleGlbBuffer(
+                        context,
+                        "models/character.glb"
+                    )
                 }
             }
-            applyGlbBuffer(buffer, label)
+            if (!isDestroyed) {
+                applyGlbBuffer(buffer, label)
+            }
         } catch (_: FileNotFoundException) {
             onAnimationsDiscovered(emptyList())
             onAssetStatusChanged(
@@ -308,6 +481,7 @@ class FilamentCharacterStage(
                     errorMessage = "002_character.glb not found in app/src/main/assets/. Place your GLB at android/app/src/main/assets/002_character.glb."
                 )
             )
+            onFirstCharacterFrameRendered()
         } catch (e: Exception) {
             onAnimationsDiscovered(emptyList())
             onAssetStatusChanged(
@@ -318,18 +492,21 @@ class FilamentCharacterStage(
                     errorMessage = e.message ?: "Failed to load bundled 002_character.glb"
                 )
             )
+            onFirstCharacterFrameRendered()
         }
     }
 
     suspend fun loadFromUri(uri: Uri) {
         val label = uri.lastPathSegment ?: "Picked GLB"
+        if (isDestroyed) return
         try {
+            onStageStep("GLB_PREPARE")
             val buffer = withContext(Dispatchers.IO) {
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                    readStreamToDirectBuffer(stream)
-                } ?: throw IllegalStateException("Cannot open selected GLB file.")
+                GlbCompatibilityProcessor.loadUriAsCompatibleGlbBuffer(context, uri)
             }
-            applyGlbBuffer(buffer, label)
+            if (!isDestroyed) {
+                applyGlbBuffer(buffer, label)
+            }
         } catch (e: Exception) {
             onAssetStatusChanged(
                 CharacterAssetStatus(
@@ -339,14 +516,47 @@ class FilamentCharacterStage(
                     errorMessage = e.message ?: "Unable to load selected GLB file."
                 )
             )
+            onFirstCharacterFrameRendered()
         }
     }
 
-    private fun applyGlbBuffer(directBuffer: ByteBuffer, sourceLabel: String) {
-        modelViewer.loadModelGlb(directBuffer)
+    private fun destroyCurrentAsset() {
+        currentAsset?.let { prev ->
+            if (assetEntitiesAdded) {
+                scene.removeEntities(prev.entities)
+                assetEntitiesAdded = false
+            }
+            assetLoader.destroyAsset(prev)
+            currentAsset = null
+        }
+        assetResourcesReady = false
+        activeGlbBuffer = null
+    }
 
-        val asset = modelViewer.asset
-        val animator = modelViewer.animator
+    private fun applyGlbBuffer(directBuffer: ByteBuffer, sourceLabel: String) {
+        if (isDestroyed) return
+        onStageStep("GLB_UPLOAD")
+
+        destroyCurrentAsset()
+        reportedFirstFrame = false
+
+        // Keep directBuffer strongly referenced until async ResourceLoader completes
+        activeGlbBuffer = directBuffer
+        val asset = assetLoader.createAsset(directBuffer)
+            ?: throw IllegalStateException("Unable to parse 3D GLB geometry.")
+        currentAsset = asset
+
+        val asyncStarted = resourceLoader.asyncBeginLoad(asset)
+        if (!asyncStarted) {
+            resourceLoader.loadResources(asset)
+            assetResourcesReady = true
+            scene.addEntities(asset.entities)
+            assetEntitiesAdded = true
+            asset.releaseSourceData()
+            activeGlbBuffer = null
+        }
+
+        val animator = asset.instance?.animator
         if (animator != null && animator.animationCount > 0) {
             animator.applyAnimation(idleAnimIndex.coerceIn(0, animator.animationCount - 1), 0f)
             animator.updateBoneMatrices()
@@ -373,10 +583,11 @@ class FilamentCharacterStage(
             emptyList()
         }
 
+        onStageStep("FIRST_RENDER")
         onAnimationsDiscovered(tracks)
         onAssetStatusChanged(
             CharacterAssetStatus(
-                isLoaded = asset != null,
+                isLoaded = true,
                 isMissingBundledGlb = false,
                 sourceLabel = sourceLabel,
                 errorMessage = null,
@@ -398,7 +609,6 @@ class FilamentCharacterStage(
             return
         }
 
-        val engine = modelViewer.engine
         val rm = engine.renderableManager
         val tm = engine.transformManager
         val domeRegex = Regex("^(coast|sky|dome|backdrop)", RegexOption.IGNORE_CASE)
@@ -426,6 +636,12 @@ class FilamentCharacterStage(
             val ex = abs(tempWorldMat[0]) * h[0] + abs(tempWorldMat[4]) * h[1] + abs(tempWorldMat[8]) * h[2]
             val ey = abs(tempWorldMat[1]) * h[0] + abs(tempWorldMat[5]) * h[1] + abs(tempWorldMat[9]) * h[2]
             val ez = abs(tempWorldMat[2]) * h[0] + abs(tempWorldMat[6]) * h[1] + abs(tempWorldMat[10]) * h[2]
+
+            if (!wx.isFinite() || !wy.isFinite() || !wz.isFinite() ||
+                !ex.isFinite() || !ey.isFinite() || !ez.isFinite()
+            ) {
+                continue
+            }
 
             val name = asset.getName(entity).orEmpty()
             val diag = hypot(hypot(ex * 2f, ey * 2f), ez * 2f)
@@ -475,26 +691,28 @@ class FilamentCharacterStage(
             val fallback = asset.boundingBox
             val fc = fallback.center
             val fh = fallback.halfExtent
-            charCenterX = fc[0]
-            charCenterY = fc[1]
-            charCenterZ = fc[2]
-            charMinY = fc[1] - fh[1]
-            charHeight = (fh[1] * 2f).coerceAtLeast(0.2f)
-            charSpan = maxOf(fh[0] * 2f, charHeight, fh[2] * 2f).coerceAtLeast(0.2f)
+            charCenterX = fc[0].takeIf { it.isFinite() } ?: 0f
+            charCenterY = fc[1].takeIf { it.isFinite() } ?: 1f
+            charCenterZ = fc[2].takeIf { it.isFinite() } ?: 0f
+            charMinY = charCenterY - (fh[1].takeIf { it.isFinite() } ?: 1f)
+            charHeight = ((fh[1].takeIf { it.isFinite() } ?: 1f) * 2f).coerceAtLeast(0.2f)
+            charSpan = maxOf(fh[0] * 2f, charHeight, fh[2] * 2f)
+                .takeIf { it.isFinite() }?.coerceAtLeast(0.2f) ?: 2f
         } else {
-            charCenterX = (minX + maxX) * 0.5f
-            charCenterY = (minY + maxY) * 0.5f
-            charCenterZ = (minZ + maxZ) * 0.5f
-            charMinY = minY
-            charHeight = (maxY - minY).coerceAtLeast(0.2f)
-            charSpan = maxOf(maxX - minX, charHeight, maxZ - minZ).coerceAtLeast(0.2f)
+            charCenterX = ((minX + maxX) * 0.5f).takeIf { it.isFinite() } ?: 0f
+            charCenterY = ((minY + maxY) * 0.5f).takeIf { it.isFinite() } ?: 1f
+            charCenterZ = ((minZ + maxZ) * 0.5f).takeIf { it.isFinite() } ?: 0f
+            charMinY = minY.takeIf { it.isFinite() } ?: 0f
+            charHeight = (maxY - minY).takeIf { it.isFinite() }?.coerceAtLeast(0.2f) ?: 2f
+            charSpan = maxOf(maxX - minX, charHeight, maxZ - minZ)
+                .takeIf { it.isFinite() }?.coerceAtLeast(0.2f) ?: 2f
         }
     }
 
     private fun syncEnvironmentDomeVisibility() {
-        if (lastDomeChatState == isChatMode || envDomeEntities.isEmpty()) return
+        if (isDestroyed || lastDomeChatState == isChatMode || envDomeEntities.isEmpty()) return
         lastDomeChatState = isChatMode
-        val rm = modelViewer.engine.renderableManager
+        val rm = engine.renderableManager
         val mask = if (isChatMode) 0x00 else 0x01
         for (entity in envDomeEntities) {
             val inst = rm.getInstance(entity)
@@ -505,8 +723,8 @@ class FilamentCharacterStage(
     }
 
     private fun applyRootFramingTransform(snapImmediate: Boolean, deltaSeconds: Float) {
-        val asset = modelViewer.asset ?: return
-        val tm = modelViewer.engine.transformManager
+        val asset = currentAsset ?: return
+        val tm = engine.transformManager
         val rootInst = tm.getInstance(asset.root)
         if (rootInst == 0) return
 
@@ -529,20 +747,24 @@ class FilamentCharacterStage(
         }
 
         // Stage: full-body + witch hat framed symmetrically
-        val stageScale = 2.15f / charSpan
+        val stageScale = 2.15f / charSpan.coerceAtLeast(0.2f)
         val stagePivotY = charCenterY
         val stageOffsetY = 0f
 
         // Chat calm: waist-up framing placing eyes/face in upper-middle (~32% from top) & hat uncropped
-        val chatCalmScale = 4.60f / charHeight
-        val chatZoomScale = 5.45f / charHeight
+        val safeHeight = charHeight.coerceAtLeast(0.2f)
+        val chatCalmScale = 4.60f / safeHeight
+        val chatZoomScale = 5.45f / safeHeight
         val chatScale = chatCalmScale + (chatZoomScale - chatCalmScale) * chatZoomBlend
-        val chatPivotY = charMinY + 0.78f * charHeight
+        val chatPivotY = charMinY + 0.78f * safeHeight
         val chatOffsetY = 0.48f + (0.42f - 0.48f) * chatZoomBlend
 
-        curScale = stageScale + (chatScale - stageScale) * chatModeBlend
-        curPivotY = stagePivotY + (chatPivotY - stagePivotY) * chatModeBlend
-        curOffsetY = stageOffsetY + (chatOffsetY - stageOffsetY) * chatModeBlend
+        curScale = (stageScale + (chatScale - stageScale) * chatModeBlend)
+            .takeIf { it.isFinite() } ?: 1f
+        curPivotY = (stagePivotY + (chatPivotY - stagePivotY) * chatModeBlend)
+            .takeIf { it.isFinite() } ?: 1f
+        curOffsetY = (stageOffsetY + (chatOffsetY - stageOffsetY) * chatModeBlend)
+            .takeIf { it.isFinite() } ?: 0f
 
         Matrix.setIdentityM(rootTransform, 0)
         Matrix.translateM(rootTransform, 0, 0f, curOffsetY, 0f)
@@ -573,7 +795,7 @@ class FilamentCharacterStage(
 
         skybox?.setColor(curSkyR, curSkyG, curSkyB, 1.0f)
 
-        val lm = modelViewer.engine.lightManager
+        val lm = engine.lightManager
         if (keyLightEntity != 0) {
             val inst = lm.getInstance(keyLightEntity)
             if (inst != 0) {
@@ -597,57 +819,9 @@ class FilamentCharacterStage(
         }
     }
 
-    private fun readAssetToDirectBuffer(assetPath: String): ByteBuffer {
-        return try {
-            context.assets.openFd(assetPath).use { afd ->
-                val totalSize = afd.length.toInt()
-                if (totalSize <= 0) {
-                    return context.assets.open(assetPath).use { readStreamToDirectBuffer(it) }
-                }
-                val direct = ByteBuffer.allocateDirect(totalSize).order(ByteOrder.nativeOrder())
-                afd.createInputStream().use { input ->
-                    val chunk = ByteArray(128 * 1024)
-                    var remaining = totalSize
-                    while (remaining > 0) {
-                        val toRead = minOf(chunk.size, remaining)
-                        val read = input.read(chunk, 0, toRead)
-                        if (read <= 0) break
-                        direct.put(chunk, 0, read)
-                        remaining -= read
-                    }
-                }
-                direct.flip()
-                direct
-            }
-        } catch (e: FileNotFoundException) {
-            if (e.message?.contains("compressed", ignoreCase = true) == true) {
-                context.assets.open(assetPath).use { readStreamToDirectBuffer(it) }
-            } else {
-                throw e
-            }
-        }
-    }
-
-    private fun readStreamToDirectBuffer(input: java.io.InputStream): ByteBuffer {
-        val output = ByteArrayOutputStream()
-        val chunk = ByteArray(64 * 1024)
-        while (true) {
-            val read = input.read(chunk)
-            if (read <= 0) break
-            output.write(chunk, 0, read)
-        }
-        val bytes = output.toByteArray()
-        return ByteBuffer.allocateDirect(bytes.size)
-            .order(ByteOrder.nativeOrder())
-            .apply {
-                put(bytes)
-                rewind()
-            }
-    }
-
     private val frameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
-            if (!isRunning) return
+            if (!isRunning || isDestroyed) return
             choreographer.postFrameCallback(this)
 
             if (startTimeNanos == 0L) {
@@ -660,47 +834,77 @@ class FilamentCharacterStage(
                 .coerceIn(0.001f, 0.1f)
             lastFrameNanos = frameTimeNanos
 
+            updateCameraLookAt()
             updateMoodEnvironment(deltaSeconds)
-            applyRootFramingTransform(snapImmediate = false, deltaSeconds = deltaSeconds)
 
-            val animator = modelViewer.animator
-            val talkingActive = isTalking || voiceState == VoiceCallState.SPEAKING
-            if (animator != null && animator.animationCount > 0) {
-                val count = animator.animationCount
-                val activeIndex = when {
-                    manualOverride -> selectedAnimIndex.coerceIn(0, count - 1)
-                    talkingActive && speakingAnimIndex in 0 until count ->
-                        speakingAnimIndex
-                    else -> idleAnimIndex.coerceIn(0, count - 1)
+            val asset = currentAsset
+            if (asset != null && !assetResourcesReady) {
+                resourceLoader.asyncUpdateLoad()
+                if (resourceLoader.asyncGetLoadProgress() >= 1.0f) {
+                    assetResourcesReady = true
+                    if (!assetEntitiesAdded) {
+                        scene.addEntities(asset.entities)
+                        assetEntitiesAdded = true
+                        lastDomeChatState = null
+                        syncEnvironmentDomeVisibility()
+                    }
+                    asset.releaseSourceData()
+                    activeGlbBuffer = null
                 }
-                val duration = animator.getAnimationDuration(activeIndex).coerceAtLeast(0.01f)
-                val animTime = (elapsedSeconds % duration).toFloat()
-                animator.applyAnimation(activeIndex, animTime)
-
-                val mouthTarget = if (talkingActive) {
-                    if (voiceState == VoiceCallState.SPEAKING) audioLevel else 0.52f
-                } else {
-                    0f
-                }
-                expressionController.applyFrame(
-                    engine = modelViewer.engine,
-                    targetExpression = currentExpression,
-                    isTalking = talkingActive,
-                    mouthRms = mouthTarget,
-                    deltaSeconds = deltaSeconds
-                )
-
-                animator.updateBoneMatrices()
             }
 
-            if (textureView.isAvailable && textureView.width > 0 && textureView.height > 0) {
-                modelViewer.render(frameTimeNanos)
+            if (asset != null && assetResourcesReady) {
+                applyRootFramingTransform(snapImmediate = false, deltaSeconds = deltaSeconds)
+
+                val animator = asset.instance?.animator
+                val talkingActive = isTalking || voiceState == VoiceCallState.SPEAKING
+                if (animator != null && animator.animationCount > 0) {
+                    val count = animator.animationCount
+                    val activeIndex = when {
+                        manualOverride -> selectedAnimIndex.coerceIn(0, count - 1)
+                        talkingActive && speakingAnimIndex in 0 until count ->
+                            speakingAnimIndex
+                        else -> idleAnimIndex.coerceIn(0, count - 1)
+                    }
+                    val duration = animator.getAnimationDuration(activeIndex).coerceAtLeast(0.01f)
+                    val animTime = (elapsedSeconds % duration).toFloat()
+                    animator.applyAnimation(activeIndex, animTime)
+
+                    val mouthTarget = if (talkingActive) {
+                        if (voiceState == VoiceCallState.SPEAKING) audioLevel else 0.52f
+                    } else {
+                        0f
+                    }
+                    expressionController.applyFrame(
+                        engine = engine,
+                        targetExpression = currentExpression,
+                        isTalking = talkingActive,
+                        mouthRms = mouthTarget,
+                        deltaSeconds = deltaSeconds
+                    )
+
+                    animator.updateBoneMatrices()
+                }
+            }
+
+            val sc = swapChain
+            if (sc != null && uiHelper.isReadyToRender &&
+                textureView.isAvailable && textureView.width > 0 && textureView.height > 0
+            ) {
+                if (renderer.beginFrame(sc, frameTimeNanos)) {
+                    renderer.render(view)
+                    renderer.endFrame()
+                    if (assetEntitiesAdded && !reportedFirstFrame) {
+                        reportedFirstFrame = true
+                        onFirstCharacterFrameRendered()
+                    }
+                }
             }
         }
     }
 
     fun start() {
-        if (isRunning) return
+        if (isRunning || isDestroyed) return
         isRunning = true
         choreographer.postFrameCallback(frameCallback)
     }
@@ -711,9 +915,23 @@ class FilamentCharacterStage(
     }
 
     fun destroy() {
+        if (isDestroyed) return
+        isDestroyed = true
         stop()
-        val engine = modelViewer.engine
-        val scene = modelViewer.scene
+
+        destroyCurrentAsset()
+
+        uiHelper.detach()
+        if (isDisplayAttached) {
+            displayHelper.detach()
+            isDisplayAttached = false
+        }
+        swapChain?.let {
+            engine.destroySwapChain(it)
+            engine.flushAndWait()
+            swapChain = null
+        }
+
         if (keyLightEntity != 0) {
             scene.remove(keyLightEntity)
             engine.destroyEntity(keyLightEntity)
@@ -736,5 +954,16 @@ class FilamentCharacterStage(
         indirectLight = null
         skybox?.let { engine.destroySkybox(it) }
         skybox = null
+
+        resourceLoader.destroy()
+        assetLoader.destroy()
+        materialProvider.destroy()
+
+        engine.destroyRenderer(renderer)
+        engine.destroyView(view)
+        engine.destroyScene(scene)
+        engine.destroyCameraComponent(cameraEntity)
+        EntityManager.get().destroy(cameraEntity)
+        engine.destroy()
     }
 }

@@ -44,7 +44,6 @@ import com.companion.zero02.data.RenderQualityPreset
 import com.companion.zero02.data.VoiceCallState
 import com.companion.zero02.ui.theme.Zero02Colors
 import com.google.android.filament.utils.Utils
-import kotlinx.coroutines.delay
 
 private const val STAGE_GUARD_PREFS = "zero02_stage_guard"
 private const val KEY_PENDING_STEP = "pending_step"
@@ -94,15 +93,21 @@ fun CharacterStage(
                             guardPrefs.edit().putString(KEY_PENDING_STEP, "UTILS_INIT").commit()
                             Utils.init()
 
-                            guardPrefs.edit().putString(KEY_PENDING_STEP, "MODEL_VIEWER_INIT").commit()
+                            guardPrefs.edit().putString(KEY_PENDING_STEP, "ENGINE_INIT").commit()
                             val stage = FilamentCharacterStage(
                                 context = context.applicationContext,
                                 textureView = textureView,
                                 onAnimationsDiscovered = onAnimationsDiscovered,
-                                onAssetStatusChanged = onAssetStatusChanged
+                                onAssetStatusChanged = onAssetStatusChanged,
+                                onStageStep = { step ->
+                                    guardPrefs.edit().putString(KEY_PENDING_STEP, step).commit()
+                                },
+                                onFirstCharacterFrameRendered = {
+                                    guardPrefs.edit().remove(KEY_PENDING_STEP).commit()
+                                }
                             )
 
-                            guardPrefs.edit().putString(KEY_PENDING_STEP, "FIRST_RENDER").commit()
+                            guardPrefs.edit().putString(KEY_PENDING_STEP, "STAGE_START").commit()
                             stageRef = stage
                             stage.start()
                         } catch (t: Throwable) {
@@ -112,13 +117,6 @@ fun CharacterStage(
                     }
                 }
             )
-        }
-
-        LaunchedEffect(stageRef) {
-            if (stageRef != null) {
-                delay(1500L)
-                guardPrefs.edit().remove(KEY_PENDING_STEP).commit()
-            }
         }
 
         DisposableEffect(lifecycleOwner, stageRef) {
@@ -136,6 +134,9 @@ fun CharacterStage(
                 try {
                     stage?.destroy()
                 } catch (_: Throwable) {
+                }
+                if (stageRef === stage) {
+                    stageRef = null
                 }
             }
         }

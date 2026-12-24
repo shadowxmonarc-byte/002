@@ -54,6 +54,7 @@ class FacialExpressionController {
     private val eyebrowBones = mutableListOf<BoneRef>()
     private val lipSmileBones = mutableListOf<BoneRef>()
     private val lipBotBones = mutableListOf<BoneRef>()
+    private val lipTopBones = mutableListOf<BoneRef>()
 
     var capabilities: FacialCapabilities = FacialCapabilities()
         private set
@@ -97,6 +98,7 @@ class FacialExpressionController {
         eyebrowBones.clear()
         lipSmileBones.clear()
         lipBotBones.clear()
+        lipTopBones.clear()
         morphBindings = emptyList()
 
         if (asset == null) {
@@ -228,6 +230,8 @@ class FacialExpressionController {
                             lipSmileBones.add(BoneRef(entity, rawName, side))
                         lower.contains("c_lips_bot") ->
                             lipBotBones.add(BoneRef(entity, rawName, side))
+                        lower.contains("c_lips_top") ->
+                            lipTopBones.add(BoneRef(entity, rawName, side))
                     }
                 }
             }
@@ -258,7 +262,8 @@ class FacialExpressionController {
                 eyelidTopBones.size +
                 eyebrowBones.size +
                 lipSmileBones.size +
-                lipBotBones.size
+                lipBotBones.size +
+                lipTopBones.size
 
         val missing = buildList {
             if (!hasMouthOpen) add("viseme_aa / mouth_open morph")
@@ -384,19 +389,45 @@ class FacialExpressionController {
             }
         }
 
-        // 5. Subtle head-space facial bone offsets (Neutral = zero facial offsets except blink)
+        // 5. Refined, readable head-space facial bone offsets (Neutral = zero facial offsets except blink)
         val unit = eyeDistWorld
 
-        val jawDeg = max(smoothedLip * 3.5f, wSurprised * 1.4f)
+        // Jaw + direct lip parting: jaw rotation alone barely separates lips on this rig
+        val jawDeg = max(smoothedLip * 2.75f, max(wSurprised * 1.95f, wExcited * 0.8f))
         if (jawDeg > 0.1f) {
             jawBone?.let { jaw ->
                 applyHeadSpaceDelta(tm, jaw.entity, rotAxisWorld = headRight, rotDeg = jawDeg)
             }
         }
 
+        val lipTopLift = max(smoothedLip * 0.022f, max(wSurprised * 0.032f, wExcited * 0.012f)) * unit
+        val lipBotDrop = max(smoothedLip * 0.032f, max(wSurprised * 0.040f, wExcited * 0.016f)) * unit
+        if (lipTopLift > 0.0001f && lipTopBones.isNotEmpty()) {
+            for (lip in lipTopBones) {
+                applyHeadSpaceDelta(
+                    tm = tm,
+                    entity = lip.entity,
+                    dWorldX = headUp[0] * lipTopLift,
+                    dWorldY = headUp[1] * lipTopLift,
+                    dWorldZ = headUp[2] * lipTopLift
+                )
+            }
+        }
+        if (lipBotDrop > 0.0001f && lipBotBones.isNotEmpty()) {
+            for (lip in lipBotBones) {
+                applyHeadSpaceDelta(
+                    tm = tm,
+                    entity = lip.entity,
+                    dWorldX = -headUp[0] * lipBotDrop,
+                    dWorldY = -headUp[1] * lipBotDrop,
+                    dWorldZ = -headUp[2] * lipBotDrop
+                )
+            }
+        }
+
         // Subtle downward glance only for Shy/Sad; zero upward eye pitch so bottom iris stays inside socket
-        val eyePitchDeg = wShy * 1.6f + wSad * 1.0f
-        val eyeYawDeg = wShy * 1.4f
+        val eyePitchDeg = wShy * 2.1f + wSad * 1.3f
+        val eyeYawDeg = wShy * 1.8f
         if (abs(eyePitchDeg) > 0.04f || abs(eyeYawDeg) > 0.04f) {
             eyeLeftBone?.let {
                 if (abs(eyePitchDeg) > 0.04f) applyHeadSpaceDelta(tm, it.entity, rotAxisWorld = headRight, rotDeg = eyePitchDeg)
@@ -409,18 +440,18 @@ class FacialExpressionController {
         }
 
         // Upper eyelids only (lower eyelids kept untouched to preserve cheek skin over eyeballs)
-        val topLidDeg =
-            blinkAmount * 19.5f +
-                wShy * 2.6f +
-                wSad * 3.7f +
-                wAngry * 3.0f +
-                wHappy * 0.9f -
-                wSurprised * 2.8f -
-                wExcited * 2.1f
+        val lidExprDeg =
+            wShy * 3.9f +
+                wSad * 5.4f +
+                wAngry * 5.0f -
+                wSurprised * 6.6f -
+                wExcited * 4.1f -
+                wHappy * 1.3f
+        val topLidDeg = lidExprDeg * (1f - blinkAmount * 0.85f) + blinkAmount * 19.5f
         if (abs(topLidDeg) > 0.04f || wConfused > 0.01f) {
             for (lid in eyelidTopBones) {
                 val asym = if (wConfused > 0.01f) {
-                    if (lid.sideSign > 0f) -wConfused * 1.0f else wConfused * 1.1f
+                    if (lid.sideSign > 0f) -wConfused * 2.2f else wConfused * 2.4f
                 } else {
                     0f
                 }
@@ -433,16 +464,16 @@ class FacialExpressionController {
 
         // Eyebrows: transformed cleanly along anatomical headUp & headForward axes
         val baseBrowLift =
-            (wSurprised * 0.032f + wExcited * 0.026f + wHappy * 0.014f + wShy * 0.008f - wAngry * 0.022f - wSad * 0.016f) * unit
+            (wSurprised * 0.058f + wExcited * 0.042f + wHappy * 0.022f + wShy * 0.012f - wAngry * 0.036f - wSad * 0.022f) * unit
         if (abs(baseBrowLift) > 0.0001f || wSad > 0.01f || wAngry > 0.01f || wShy > 0.01f || wConfused > 0.01f) {
             for (brow in eyebrowBones) {
                 val innerDy = when {
-                    brow.isInnerBrow -> (wShy * 0.010f + wSad * 0.018f - wAngry * 0.016f) * unit
-                    brow.isOuterBrow -> -wSad * 0.010f * unit
+                    brow.isInnerBrow -> (wShy * 0.018f + wSad * 0.034f - wAngry * 0.026f) * unit
+                    brow.isOuterBrow -> -wSad * 0.018f * unit
                     else -> 0f
                 }
-                val confusedDy = brow.sideSign * wConfused * 0.022f * unit
-                val rollDeg = brow.sideSign * (wAngry * 6.0f - wSad * 4.8f - wShy * 3.1f) + wConfused * 3.1f
+                val confusedDy = brow.sideSign * wConfused * 0.040f * unit
+                val rollDeg = brow.sideSign * (wAngry * 9.2f - wSad * 8.0f - wShy * 4.3f) + wConfused * 5.4f
                 val totalUp = baseBrowLift + innerDy + confusedDy
                 applyHeadSpaceDelta(
                     tm = tm,
@@ -456,12 +487,12 @@ class FacialExpressionController {
             }
         }
 
-        // Lip corners: delicate anime smile/sadness along headUp & headRight
-        val smileLift = (wHappy * 0.022f + wExcited * 0.028f + wShy * 0.014f - wSad * 0.016f - wAngry * 0.012f) * unit
-        val smileWide = (wHappy * 0.014f + wExcited * 0.018f + wShy * 0.008f - wSurprised * 0.008f) * unit
+        // Lip corners: cute anime smiles, soft sadness, slight narrowed corners on Surprised "o"
+        val smileLift = (wHappy * 0.030f + wExcited * 0.036f + wShy * 0.018f - wSad * 0.026f - wAngry * 0.018f) * unit
+        val smileWide = (wHappy * 0.020f + wExcited * 0.024f + wShy * 0.010f - wSurprised * 0.018f) * unit
         if (abs(smileLift) > 0.0001f || abs(smileWide) > 0.0001f || wConfused > 0.01f) {
             for (corner in lipSmileBones) {
-                val asymY = smileLift + corner.sideSign * wConfused * 0.006f * unit
+                val asymY = smileLift + corner.sideSign * wConfused * 0.012f * unit
                 val wideX = corner.sideSign * smileWide
                 applyHeadSpaceDelta(
                     tm = tm,
@@ -473,35 +504,32 @@ class FacialExpressionController {
             }
         }
 
-        // Poised head & neck attitude
+        // Head posture: apply pitch, yaw, and roll all on head.x so head/face/hair/hat move rigidly together
+        // (In this rig head.x is NOT a child of neck.x; rotating neck.x independently tears lower jaw/dress vertices.)
         var headPitchDeg =
-            -wHappy * 0.9f -
-                wExcited * 1.25f -
-                wSurprised * 1.6f +
-                wSad * 2.3f +
-                wAngry * 1.4f +
-                wShy * 2.4f
-        var headYawDeg = wShy * 2.8f - wAngry * 1.1f + wConfused * 1.4f
-        val headRollDeg = wHappy * 2.0f + wExcited * 1.6f - wShy * 2.0f + wConfused * 3.6f
+            -wHappy * 1.0f -
+                wExcited * 1.6f -
+                wSurprised * 1.85f +
+                wSad * 2.75f +
+                wAngry * 1.6f +
+                wShy * 2.6f
+        var headYawDeg = wShy * 3.15f - wAngry * 1.4f + wConfused * 1.85f
+        val headRollDeg = wHappy * 2.3f + wExcited * 1.85f - wShy * 2.3f + wConfused * 5.4f
 
         if (isTalking) {
-            headPitchDeg += sin(elapsedTime * 4.0f) * 1.1f * smoothedLip
-            headYawDeg += sin(elapsedTime * 1.9f) * 0.9f
+            headPitchDeg += sin(elapsedTime * 4.0f) * 1.0f * smoothedLip
+            headYawDeg += sin(elapsedTime * 1.9f) * 0.8f
         }
 
-        if (abs(headPitchDeg) > 0.04f) {
-            headBone?.let { head ->
+        headBone?.let { head ->
+            if (abs(headPitchDeg) > 0.04f) {
                 applyHeadSpaceDelta(tm, head.entity, rotAxisWorld = headRight, rotDeg = headPitchDeg)
             }
-        }
-        if (abs(headYawDeg) > 0.04f || abs(headRollDeg) > 0.04f) {
-            neckBone?.let { neck ->
-                if (abs(headYawDeg) > 0.04f) {
-                    applyHeadSpaceDelta(tm, neck.entity, rotAxisWorld = floatArrayOf(0f, 1f, 0f), rotDeg = headYawDeg * 0.55f)
-                }
-                if (abs(headRollDeg) > 0.04f) {
-                    applyHeadSpaceDelta(tm, neck.entity, rotAxisWorld = headForward, rotDeg = headRollDeg * 0.65f)
-                }
+            if (abs(headYawDeg) > 0.04f) {
+                applyHeadSpaceDelta(tm, head.entity, rotAxisWorld = floatArrayOf(0f, 1f, 0f), rotDeg = headYawDeg * 0.65f)
+            }
+            if (abs(headRollDeg) > 0.04f) {
+                applyHeadSpaceDelta(tm, head.entity, rotAxisWorld = headForward, rotDeg = headRollDeg * 0.72f)
             }
         }
     }
@@ -570,6 +598,9 @@ class FacialExpressionController {
         rotAxisWorld: FloatArray? = null,
         rotDeg: Float = 0f
     ) {
+        if (!dWorldX.isFinite() || !dWorldY.isFinite() || !dWorldZ.isFinite() || !rotDeg.isFinite()) {
+            return
+        }
         val instance = tm.getInstance(entity)
         if (instance == 0) return
 
@@ -601,7 +632,7 @@ class FacialExpressionController {
                 worldVec4[3] = 0f
                 Matrix.multiplyMV(localVec4, 0, tempInvMat, 0, worldVec4, 0)
                 val len = hypot(hypot(localVec4[0], localVec4[1]), localVec4[2])
-                if (len > 1e-5f) {
+                if (len.isFinite() && len > 1e-5f) {
                     val ax = localVec4[0] / len
                     val ay = localVec4[1] / len
                     val az = localVec4[2] / len
@@ -612,6 +643,8 @@ class FacialExpressionController {
             }
         }
 
-        tm.setTransform(instance, tempLocalMat)
+        if (tempLocalMat.all { it.isFinite() }) {
+            tm.setTransform(instance, tempLocalMat)
+        }
     }
 }
