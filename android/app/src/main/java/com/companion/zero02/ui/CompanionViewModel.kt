@@ -214,6 +214,7 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
             it.copy(
                 characterStatus = it.characterStatus.copy(
                     isLoading = true,
+                    progressMessage = "Opening selected GLB...",
                     errorMessage = null
                 )
             )

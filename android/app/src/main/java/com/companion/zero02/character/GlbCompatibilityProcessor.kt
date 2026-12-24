@@ -60,13 +60,13 @@ object GlbCompatibilityProcessor {
             val cachedFast = findValidCachedFile(context, fastSig)
             if (cachedFast != null) {
                 onProgress("Loading cached 3D model...")
-                return readFileToDirectBuffer(cachedFast)
+                return readFileToDirectBuffer(cachedFast, isCancelled)
             }
         }
 
         if (isCancelled()) throw java.util.concurrent.CancellationException("GLB load cancelled")
         onProgress("Preparing $assetPath...")
-        val rawFile = materializeAssetToTempFile(context, assetPath)
+        val rawFile = materializeAssetToTempFile(context, assetPath, isCancelled)
         val sig = "${assetPath.replace('/', '_')}_${rawFile.length()}_$maxTexDim"
         return try {
             processFileWithCache(context, rawFile, sig, maxTexDim, onProgress, isCancelled)
@@ -87,7 +87,13 @@ object GlbCompatibilityProcessor {
         return try {
             context.contentResolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(tempIn).use { output ->
-                    input.copyTo(output, bufferSize = 128 * 1024)
+                    val chunk = ByteArray(128 * 1024)
+                    while (true) {
+                        if (isCancelled()) throw java.util.concurrent.CancellationException("GLB load cancelled")
+                        val read = input.read(chunk)
+                        if (read <= 0) break
+                        output.write(chunk, 0, read)
+                    }
                 }
             } ?: throw IllegalStateException("Cannot open selected GLB file.")
             if (tempIn.length() < 20L) {
@@ -108,12 +114,22 @@ object GlbCompatibilityProcessor {
         return if (cachedFile.exists() && cachedFile.length() > 20L) cachedFile else null
     }
 
-    private fun materializeAssetToTempFile(context: Context, assetPath: String): File {
+    private fun materializeAssetToTempFile(
+        context: Context,
+        assetPath: String,
+        isCancelled: () -> Boolean
+    ): File {
         val temp = File.createTempFile("zero02_asset_", ".glb", context.cacheDir)
         try {
             context.assets.open(assetPath).use { input ->
                 FileOutputStream(temp).use { output ->
-                    input.copyTo(output, bufferSize = 128 * 1024)
+                    val chunk = ByteArray(128 * 1024)
+                    while (true) {
+                        if (isCancelled()) throw java.util.concurrent.CancellationException("GLB load cancelled")
+                        val read = input.read(chunk)
+                        if (read <= 0) break
+                        output.write(chunk, 0, read)
+                    }
                 }
             }
             return temp
@@ -137,7 +153,7 @@ object GlbCompatibilityProcessor {
 
         if (cachedFile.exists() && cachedFile.length() > 20L) {
             onProgress("Loading cached 3D model...")
-            return readFileToDirectBuffer(cachedFile)
+            return readFileToDirectBuffer(cachedFile, isCancelled)
         }
 
         // Remove stale cached models so mobile storage & cache stay lean
@@ -158,11 +174,11 @@ object GlbCompatibilityProcessor {
                     tmpOut.delete()
                 }
                 onProgress("Opening optimized 3D model...")
-                readFileToDirectBuffer(cachedFile)
+                readFileToDirectBuffer(cachedFile, isCancelled)
             } else {
                 tmpOut.delete()
                 onProgress("Opening 3D model...")
-                readFileToDirectBuffer(sourceFile)
+                readFileToDirectBuffer(sourceFile, isCancelled)
             }
         } catch (t: Throwable) {
             tmpOut.delete()
@@ -275,14 +291,14 @@ object GlbCompatibilityProcessor {
                             } else if (binOffset >= 0L) {
                                 val oldOff = origBvOffsets[bvIdx]
                                 val oldLen = origBvLengths[bvIdx]
-                                binBytesWritten += copyRangeFromRafToStream(raf, binOffset + oldOff, oldLen, binFos)
+                                binBytesWritten += copyRangeFromRafToStream(raf, binOffset + oldOff, oldLen, binFos, isCancelled)
                                 bv.put("byteOffset", newOffset)
                             }
                         }
                     } else {
                         // Keep original BIN byte offsets intact and append any replacements/new buffers
                         if (binOffset >= 0L && binLength > 0) {
-                            binBytesWritten += copyRangeFromRafToStream(raf, binOffset, binLength, binFos)
+                            binBytesWritten += copyRangeFromRafToStream(raf, binOffset, binLength, binFos, isCancelled)
                         }
                         for (replacement in downscaledImages.values) {
                             val newOffset = padFileStreamTo4(binFos, binBytesWritten)
@@ -314,7 +330,9 @@ object GlbCompatibilityProcessor {
                             origBvLengths = origBvLengths,
                             origBvStrides = origBvStrides,
                             binOut = skinExtra,
-                            binBaseOffset = baseOff
+                            binBaseOffset = baseOff,
+                            onProgress = onProgress,
+                            isCancelled = isCancelled
                         )
                         val extraBytes = skinExtra.toByteArray()
                         binFos.write(extraBytes)
@@ -472,7 +490,9 @@ object GlbCompatibilityProcessor {
         origBvLengths: IntArray,
         origBvStrides: IntArray,
         binOut: ByteArrayOutputStream,
-        binBaseOffset: Int
+        binBaseOffset: Int,
+        onProgress: (String) -> Unit,
+        isCancelled: () -> Boolean
     ) {
         val origSkins = root.optJSONArray("skins") ?: return
         val nodes = root.optJSONArray("nodes") ?: return
@@ -506,7 +526,11 @@ object GlbCompatibilityProcessor {
             }
 
             val refs = nodesBySkin[skinIdx].orEmpty()
-            val usages = refs.map { (ni, mi) ->
+            val usages = refs.mapIndexed { idx, (ni, mi) ->
+                if (isCancelled()) throw java.util.concurrent.CancellationException("GLB load cancelled")
+                if (idx % 32 == 0) {
+                    onProgress("Analyzing rig (${idx + 1}/${refs.size})...")
+                }
                 val meshObj = meshes.getJSONObject(mi)
                 val used = collectMeshJointIndices(
                     raf = raf,
@@ -882,7 +906,8 @@ object GlbCompatibilityProcessor {
         raf: RandomAccessFile,
         offset: Long,
         length: Int,
-        out: FileOutputStream
+        out: FileOutputStream,
+        isCancelled: () -> Boolean
     ): Long {
         if (length <= 0) return 0L
         raf.seek(offset)
@@ -890,6 +915,7 @@ object GlbCompatibilityProcessor {
         var remaining = length
         var total = 0L
         while (remaining > 0) {
+            if (isCancelled()) throw java.util.concurrent.CancellationException("GLB load cancelled")
             val read = raf.read(chunk, 0, minOf(chunk.size, remaining))
             if (read <= 0) break
             out.write(chunk, 0, read)
@@ -914,7 +940,10 @@ object GlbCompatibilityProcessor {
         return stream.size()
     }
 
-    private fun readFileToDirectBuffer(file: File): ByteBuffer {
+    private fun readFileToDirectBuffer(
+        file: File,
+        isCancelled: () -> Boolean
+    ): ByteBuffer {
         val len = file.length()
         if (len < 20L || len > Int.MAX_VALUE) {
             throw IllegalStateException("Invalid GLB size (${len} bytes).")
@@ -929,6 +958,7 @@ object GlbCompatibilityProcessor {
             val chunk = ByteArray(128 * 1024)
             var remaining = size
             while (remaining > 0) {
+                if (isCancelled()) throw java.util.concurrent.CancellationException("GLB load cancelled")
                 val read = input.read(chunk, 0, minOf(chunk.size, remaining))
                 if (read <= 0) break
                 direct.put(chunk, 0, read)

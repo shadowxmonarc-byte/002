@@ -14,35 +14,263 @@ const MODELS_DIR = path.join(ASSETS_DIR, "models");
 const CHARACTER_GLB_PATH = path.join(ASSETS_DIR, "002_character.glb");
 const PORT = Number(process.env.PORT || 3000);
 
-const apiKey = process.env.GEMINI_API_KEY || "";
+type GeminiKeyStatus =
+  | "ok"
+  | "missing"
+  | "placeholder"
+  | "has_whitespace"
+  | "unsupported_token_format";
 
-const ai = apiKey
-  ? new GoogleGenAI({
-      apiKey,
+interface ResolvedGeminiKey {
+  key: string;
+  status: GeminiKeyStatus;
+  warning: string | null;
+}
+
+const PLACEHOLDER_KEY_REGEX =
+  /^(my_gemini_api_key|your_api_key|your_gemini_api_key|replace_me|changeme|placeholder|todo|none|null|undefined)$/i;
+
+function resolveGeminiKey(): ResolvedGeminiKey {
+  const raw = process.env.GEMINI_API_KEY;
+  if (typeof raw !== "string") {
+    return {
+      key: "",
+      status: "missing",
+      warning: "GEMINI_API_KEY is not set in the server environment.",
+    };
+  }
+
+  let cleaned = raw.trim();
+  if (
+    cleaned.length >= 2 &&
+    ((cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+      (cleaned.startsWith("'") && cleaned.endsWith("'")))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+
+  if (!cleaned) {
+    return {
+      key: "",
+      status: "missing",
+      warning: "GEMINI_API_KEY is empty on the server.",
+    };
+  }
+
+  if (PLACEHOLDER_KEY_REGEX.test(cleaned)) {
+    return {
+      key: "",
+      status: "placeholder",
+      warning: "GEMINI_API_KEY is still set to a placeholder value.",
+    };
+  }
+
+  if (/\s/.test(cleaned)) {
+    return {
+      key: cleaned,
+      status: "has_whitespace",
+      warning: "GEMINI_API_KEY contains unexpected whitespace or line breaks.",
+    };
+  }
+
+  if (cleaned.startsWith("AQ.")) {
+    return {
+      key: cleaned,
+      status: "unsupported_token_format",
+      warning:
+        "GEMINI_API_KEY uses an 'AQ.' token format, which Gemini Developer API rejects with 401. Use a standard Google AI Studio API key (starts with 'AIza').",
+    };
+  }
+
+  return { key: cleaned, status: "ok", warning: null };
+}
+
+class BackendConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "BackendConfigError";
+  }
+}
+
+let cachedClientKey = "";
+let cachedAi: GoogleGenAI | null = null;
+let cachedLiveAi: GoogleGenAI | null = null;
+
+function ensureGeminiClients(): { ai: GoogleGenAI; liveAi: GoogleGenAI } {
+  const resolved = resolveGeminiKey();
+  if (!resolved.key) {
+    throw new BackendConfigError(
+      `${resolved.warning || "GEMINI_API_KEY is not configured on the server."} Set a valid GEMINI_API_KEY in your host's Environment Variables and redeploy.`
+    );
+  }
+  if (resolved.key !== cachedClientKey || !cachedAi || !cachedLiveAi) {
+    cachedClientKey = resolved.key;
+    cachedAi = new GoogleGenAI({
+      apiKey: resolved.key,
       httpOptions: { headers: { "User-Agent": "aistudio-build" } },
-    })
-  : null;
-
-const liveAi = apiKey
-  ? new GoogleGenAI({
-      apiKey,
+    });
+    cachedLiveAi = new GoogleGenAI({
+      apiKey: resolved.key,
       apiVersion: "v1beta",
       httpOptions: { headers: { "User-Agent": "aistudio-build" } },
-    })
-  : null;
+    });
+  }
+  return { ai: cachedAi, liveAi: cachedLiveAi };
+}
 
 function requireGeminiClient(): GoogleGenAI {
-  if (!ai) {
-    throw new Error("GEMINI_API_KEY is not configured on the server. Add it in Settings > Secrets.");
-  }
-  return ai;
+  return ensureGeminiClients().ai;
 }
 
 function requireLiveGeminiClient(): GoogleGenAI {
-  if (!liveAi) {
-    throw new Error("GEMINI_API_KEY is not configured on the server. Add it in Settings > Secrets.");
+  return ensureGeminiClients().liveAi;
+}
+
+function scrubSecrets(text: string): string {
+  return text
+    .replace(/AIza[0-9A-Za-z_-]{10,}/g, "[REDACTED_KEY]")
+    .replace(/AQ\.[0-9A-Za-z_.-]{10,}/g, "[REDACTED_TOKEN]")
+    .replace(/ya29\.[0-9A-Za-z_.-]{10,}/g, "[REDACTED_TOKEN]")
+    .replace(/Bearer\s+[0-9A-Za-z._-]+/gi, "Bearer [REDACTED]")
+    .replace(/([?&]key=)[^&\s"']+/gi, "$1[REDACTED]");
+}
+
+function extractUpstreamErrorDetails(err: unknown): {
+  httpStatus: number | null;
+  googleStatus: string | null;
+  reason: string | null;
+  detailMessage: string | null;
+} {
+  const rec = (err && typeof err === "object" ? err : {}) as Record<string, unknown>;
+  let httpStatus: number | null =
+    typeof rec.statusCode === "number"
+      ? rec.statusCode
+      : typeof rec.status === "number"
+        ? rec.status
+        : null;
+  let googleStatus: string | null = null;
+  let reason: string | null = null;
+  let detailMessage: string | null = null;
+
+  const parseBody = (raw: unknown) => {
+    if (!raw) return;
+    let parsed: unknown = raw;
+    if (typeof raw === "string") {
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        const trimmed = raw.trim();
+        if (trimmed && !detailMessage && trimmed.length < 400) {
+          detailMessage = trimmed;
+        }
+        return;
+      }
+    }
+    const item = Array.isArray(parsed) ? parsed[0] : parsed;
+    if (!item || typeof item !== "object") return;
+    const errObj =
+      (item as Record<string, unknown>).error &&
+      typeof (item as Record<string, unknown>).error === "object"
+        ? ((item as Record<string, unknown>).error as Record<string, unknown>)
+        : (item as Record<string, unknown>);
+
+    if (httpStatus === null && typeof errObj.code === "number") {
+      httpStatus = errObj.code;
+    }
+    if (typeof errObj.status === "string" && errObj.status) {
+      googleStatus = errObj.status;
+    }
+    if (typeof errObj.message === "string" && errObj.message) {
+      detailMessage = errObj.message;
+    }
+    if (Array.isArray(errObj.details)) {
+      for (const d of errObj.details) {
+        if (d && typeof d === "object" && typeof (d as Record<string, unknown>).reason === "string") {
+          reason = (d as Record<string, unknown>).reason as string;
+          break;
+        }
+      }
+    }
+  };
+
+  parseBody(rec.body);
+  if (!detailMessage) parseBody(rec.error);
+
+  const rawMsg = err instanceof Error ? err.message : "";
+  if (httpStatus === null && /^\s*(4\d\d|5\d\d)\b/.test(rawMsg)) {
+    httpStatus = Number(rawMsg.trim().slice(0, 3));
   }
-  return liveAi;
+  if (!detailMessage && rawMsg && !rawMsg.includes('"httpMeta"')) {
+    detailMessage = rawMsg;
+  }
+
+  return {
+    httpStatus,
+    googleStatus,
+    reason,
+    detailMessage: detailMessage ? scrubSecrets(detailMessage).slice(0, 260) : null,
+  };
+}
+
+function formatGeminiError(err: unknown, surface: "chat" | "voices" | "live"): string {
+  if (err instanceof BackendConfigError) {
+    console.error(
+      "[002][backend_config_error]",
+      JSON.stringify({ surface, source: "backend_config", message: err.message })
+    );
+    return err.message;
+  }
+
+  const keyInfo = resolveGeminiKey();
+  const { httpStatus, googleStatus, reason, detailMessage } = extractUpstreamErrorDetails(err);
+
+  console.error(
+    "[002][gemini_upstream_error]",
+    JSON.stringify({
+      surface,
+      source: "gemini_upstream",
+      httpStatus,
+      googleStatus,
+      reason,
+      keyStatus: keyInfo.status,
+      detailMessage,
+    })
+  );
+
+  if (httpStatus === 401) {
+    if (reason === "ACCESS_TOKEN_TYPE_UNSUPPORTED" || keyInfo.status === "unsupported_token_format") {
+      return "Gemini API authentication failed (401: unsupported key/token type). Replace GEMINI_API_KEY in Render with a standard Google AI Studio API key (starts with 'AIza'), then redeploy.";
+    }
+    return "Gemini API rejected authentication (401 UNAUTHENTICATED). Verify GEMINI_API_KEY in Render Environment Variables is a valid Google AI Studio API key and redeploy.";
+  }
+
+  if (httpStatus === 400 && reason === "API_KEY_INVALID") {
+    return "Gemini API key is invalid (400). Check GEMINI_API_KEY in Render for typos, extra quotes, or spaces, then redeploy.";
+  }
+
+  if (httpStatus === 403) {
+    return detailMessage
+      ? `Gemini API permission denied (403): ${detailMessage}`
+      : "Gemini API permission denied (403). Check that GEMINI_API_KEY is active and unrestricted for the Gemini API.";
+  }
+
+  if (httpStatus === 404) {
+    return "Configured Gemini model was not found (404). Verify model availability for your API key.";
+  }
+
+  if (httpStatus === 429) {
+    return "Gemini API rate limit or quota reached (429). Please wait a moment or check your API quota/billing.";
+  }
+
+  if (httpStatus && httpStatus >= 500) {
+    return `Gemini API service error (${httpStatus}). Please try again in a moment.`;
+  }
+
+  if (detailMessage) {
+    return httpStatus ? `Gemini API error (${httpStatus}): ${detailMessage}` : detailMessage;
+  }
+
+  return "Unable to reach Gemini AI. Check backend logs and GEMINI_API_KEY configuration.";
 }
 
 interface ConversationTurn {
@@ -239,10 +467,13 @@ async function startServer() {
 
   // Health & capability endpoint for Android client diagnostics
   app.get("/api/health", (_req, res) => {
+    const keyInfo = resolveGeminiKey();
     res.json({
       status: "ok",
       appName: "002",
-      geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+      geminiConfigured: Boolean(keyInfo.key),
+      geminiKeyStatus: keyInfo.status,
+      geminiKeyWarning: keyInfo.warning,
       characterGlbExists: fs.existsSync(CHARACTER_GLB_PATH),
       models: {
         chat: "gemini-3.5-flash-lite",
@@ -561,7 +792,7 @@ async function startServer() {
 
       res.json({ voices: prioritized.slice(0, 48) });
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Failed to fetch voices";
+      const message = formatGeminiError(err, "voices");
       res.status(200).json({
         fallback: true,
         error: message,
@@ -746,10 +977,7 @@ async function startServer() {
       });
       res.end();
     } catch (err) {
-      const message =
-        err instanceof Error
-          ? err.message
-          : "Unable to connect to Gemini AI. Please verify server configuration.";
+      const message = formatGeminiError(err, "chat");
       writeEvent({ type: "error", message });
       if (!res.writableEnded) res.end();
     }
@@ -959,10 +1187,7 @@ async function startServer() {
         if (queued) handleClientMessage(queued);
       }
     } catch (err) {
-      const message =
-        err instanceof Error
-          ? err.message
-          : "Failed to initialize Gemini Live session.";
+      const message = formatGeminiError(err, "live");
       safeSend({ type: "error", message });
       clientWs.close();
       return;

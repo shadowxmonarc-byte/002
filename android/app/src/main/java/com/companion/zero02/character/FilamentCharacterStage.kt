@@ -132,6 +132,7 @@ class FilamentCharacterStage(
     private var lastAsyncProgressNanos = 0L
     private var lastAsyncUiUpdateNanos = 0L
     private var syncFallbackAttempted = false
+    private var renderReadyWaitStartNanos = 0L
 
     private var keyLightEntity = 0
     private var fillLightEntity = 0
@@ -660,6 +661,7 @@ class FilamentCharacterStage(
         lastAsyncProgress = -1f
         lastAsyncProgressNanos = 0L
         syncFallbackAttempted = false
+        renderReadyWaitStartNanos = 0L
     }
 
     private fun applyGlbBuffer(directBuffer: ByteBuffer, sourceLabel: String) {
@@ -1010,7 +1012,7 @@ class FilamentCharacterStage(
                 try {
                     resourceLoader.asyncUpdateLoad()
                     val progress = resourceLoader.asyncGetLoadProgress().coerceIn(0f, 1f)
-                    if (progress > lastAsyncProgress + 0.005f) {
+                    if (progress > lastAsyncProgress + 0.02f) {
                         lastAsyncProgress = progress
                         lastAsyncProgressNanos = frameTimeNanos
                     }
@@ -1046,6 +1048,7 @@ class FilamentCharacterStage(
                         }
                         asset.releaseSourceData()
                         activeGlbBuffer = null
+                        renderReadyWaitStartNanos = frameTimeNanos
                     }
                 } catch (t: Throwable) {
                     destroyCurrentAsset()
@@ -1123,6 +1126,22 @@ class FilamentCharacterStage(
                     if (assetEntitiesAdded && !reportedFirstFrame) {
                         markCharacterVisible()
                     }
+                }
+            } else if (assetEntitiesAdded && !reportedFirstFrame) {
+                if (renderReadyWaitStartNanos == 0L) {
+                    renderReadyWaitStartNanos = frameTimeNanos
+                } else if (frameTimeNanos - renderReadyWaitStartNanos > 15_000_000_000L) {
+                    reportedFirstFrame = true
+                    onFirstCharacterFrameRendered()
+                    onAssetStatusChanged(
+                        CharacterAssetStatus(
+                            isLoaded = false,
+                            isLoading = false,
+                            sourceLabel = pendingSourceLabel,
+                            progressMessage = null,
+                            errorMessage = "3D display surface did not become ready. Tap Retry."
+                        )
+                    )
                 }
             }
         }

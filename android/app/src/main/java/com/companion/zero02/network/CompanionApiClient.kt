@@ -238,7 +238,9 @@ class CompanionApiClient {
                             finished = true
                             trySend(
                                 ChatStreamEvent.Error(
-                                    json.optString("message", "AI response failed.")
+                                    sanitizeServerErrorMessage(
+                                        json.optString("message", "AI response failed.")
+                                    )
                                 )
                             )
                             close()
@@ -280,7 +282,7 @@ class CompanionApiClient {
                                 ""
                             }
                             if (bodyHint.isNotBlank()) {
-                                "Backend error (HTTP ${response.code}): $bodyHint"
+                                "Backend error (HTTP ${response.code}): ${sanitizeServerErrorMessage(bodyHint)}"
                             } else {
                                 "Backend error (HTTP ${response.code}). Check Backend URL in Settings."
                             }
@@ -319,6 +321,28 @@ class CompanionApiClient {
 
         const val PLACEHOLDER_HOST_ERROR =
             "Placeholder URL detected (do not use 'x' or 'your-app'). Enter a deployed https:// URL or your PC's real numeric Wi-Fi IPv4 (e.g., http://192.168.1.50:3000)."
+
+        fun sanitizeServerErrorMessage(raw: String): String {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return "AI response failed. Please try again."
+            if (trimmed.contains("httpMeta", ignoreCase = true)) {
+                return when {
+                    trimmed.contains("401") ->
+                        "Gemini API authentication failed (401). Check GEMINI_API_KEY on your Render backend (use a valid Google AI Studio API key starting with 'AIza') and redeploy."
+                    trimmed.contains("403") ->
+                        "Gemini API permission denied (403). Verify GEMINI_API_KEY is enabled for Gemini API on your backend."
+                    trimmed.contains("400") ->
+                        "Gemini API request rejected (400). Verify GEMINI_API_KEY on your backend has no extra quotes or spaces."
+                    trimmed.contains("429") ->
+                        "Gemini API rate limit or quota reached (429). Please wait a moment and try again."
+                    else ->
+                        "Gemini API error. Check Render backend logs and GEMINI_API_KEY configuration."
+                }
+            }
+            return trimmed
+                .replace(Regex("AIza[0-9A-Za-z_-]{10,}"), "[REDACTED_KEY]")
+                .replace(Regex("AQ\\.[0-9A-Za-z_.-]{10,}"), "[REDACTED_TOKEN]")
+        }
 
         private val IPV4_ATTEMPT_REGEX = Regex("^[0-9.]+$")
         private val IPV4_STRICT_REGEX = Regex("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$")
