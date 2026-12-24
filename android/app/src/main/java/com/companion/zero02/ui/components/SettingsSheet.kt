@@ -265,7 +265,15 @@ fun SettingsSheet(
                 value = backendUrl,
                 onValueChange = { backendUrl = it },
                 label = { Text("Backend URL") },
-                placeholder = { Text("http://10.0.2.2:3000 or https://...") },
+                placeholder = { Text("https://your-server... or http://192.168.x.x:3000") },
+                supportingText = {
+                    Text(
+                        text = "On a real phone, do not use 10.0.2.2 (emulator only). Use your deployed https:// URL or your PC's Wi-Fi IP with port 3000.",
+                        fontSize = 11.sp,
+                        color = Zero02Colors.TextMuted,
+                        lineHeight = 15.sp
+                    )
+                },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
                 colors = OutlinedTextFieldDefaults.colors(

@@ -1,5 +1,6 @@
 package com.companion.zero02.network
 
+import android.os.Build
 import com.companion.zero02.data.ChatMessage
 import com.companion.zero02.data.ConversationMood
 import com.companion.zero02.data.FacialExpression
@@ -19,6 +20,9 @@ import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
 import okhttp3.sse.EventSources
 import org.json.JSONObject
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 
 sealed class ChatStreamEvent {
@@ -44,7 +48,7 @@ data class BackendHealth(
 
 class CompanionApiClient {
     val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(45, TimeUnit.SECONDS)
         .callTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
@@ -54,13 +58,21 @@ class CompanionApiClient {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
     suspend fun checkHealth(baseUrl: String): BackendHealth = withContext(Dispatchers.IO) {
-        val clean = baseUrl.trim().trimEnd('/')
+        val clean = normalizeBackendUrl(baseUrl)
+        if (isEmulatorOnlyLoopbackOnPhysicalDevice(clean)) {
+            return@withContext BackendHealth(
+                ok = false,
+                geminiConfigured = false,
+                characterGlbExists = false,
+                message = EMULATOR_LOOPBACK_ERROR
+            )
+        }
         try {
             val req = Request.Builder().url("$clean/api/health").get().build()
             httpClient.newCall(req).execute().use { res ->
                 val body = res.body?.string().orEmpty()
                 if (!res.isSuccessful) {
-                    return@withContext BackendHealth(false, false, false, "HTTP ${res.code}")
+                    return@withContext BackendHealth(false, false, false, "HTTP ${res.code} from $clean")
                 }
                 val json = JSONObject(body)
                 BackendHealth(
@@ -75,12 +87,13 @@ class CompanionApiClient {
                 )
             }
         } catch (e: Exception) {
-            BackendHealth(false, false, false, e.message ?: "Unable to reach backend")
+            BackendHealth(false, false, false, friendlyConnectionError(clean, e))
         }
     }
 
     suspend fun fetchVoices(baseUrl: String): List<VoiceOption> = withContext(Dispatchers.IO) {
-        val clean = baseUrl.trim().trimEnd('/')
+        val clean = normalizeBackendUrl(baseUrl)
+        if (isEmulatorOnlyLoopbackOnPhysicalDevice(clean)) return@withContext defaultVoices()
         try {
             val req = Request.Builder().url("$clean/api/voices").get().build()
             httpClient.newCall(req).execute().use { res ->
@@ -109,7 +122,8 @@ class CompanionApiClient {
 
     suspend fun fetchHistory(baseUrl: String, sessionId: String): List<ChatMessage> =
         withContext(Dispatchers.IO) {
-            val clean = baseUrl.trim().trimEnd('/')
+            val clean = normalizeBackendUrl(baseUrl)
+            if (isEmulatorOnlyLoopbackOnPhysicalDevice(clean)) return@withContext emptyList()
             try {
                 val req = Request.Builder()
                     .url("$clean/api/chat/history?sessionId=$sessionId")
@@ -141,7 +155,8 @@ class CompanionApiClient {
 
     suspend fun clearHistory(baseUrl: String, sessionId: String): Boolean =
         withContext(Dispatchers.IO) {
-            val clean = baseUrl.trim().trimEnd('/')
+            val clean = normalizeBackendUrl(baseUrl)
+            if (isEmulatorOnlyLoopbackOnPhysicalDevice(clean)) return@withContext false
             try {
                 val body = JSONObject().put("sessionId", sessionId).toString().toRequestBody(jsonMediaType)
                 val req = Request.Builder().url("$clean/api/chat/clear").post(body).build()
@@ -158,7 +173,13 @@ class CompanionApiClient {
         persona: String,
         screenFrameBase64: String?
     ): Flow<ChatStreamEvent> = callbackFlow {
-        val clean = baseUrl.trim().trimEnd('/')
+        val clean = normalizeBackendUrl(baseUrl)
+        if (isEmulatorOnlyLoopbackOnPhysicalDevice(clean)) {
+            trySend(ChatStreamEvent.Error(EMULATOR_LOOPBACK_ERROR))
+            close()
+            awaitClose {}
+            return@callbackFlow
+        }
         val payload = JSONObject().apply {
             put("sessionId", sessionId)
             put("message", message)
@@ -241,9 +262,11 @@ class CompanionApiClient {
                 response: Response?
             ) {
                 if (!finished) {
-                    val msg = t?.message
-                        ?: response?.let { "Backend error (HTTP ${it.code})" }
-                        ?: "Unable to reach 002 backend. Check Backend URL in Settings."
+                    val msg = when {
+                        t != null -> friendlyConnectionError(clean, t)
+                        response != null -> "Backend error (HTTP ${response.code}). Check Backend URL in Settings."
+                        else -> "Unable to reach 002 backend. Check Backend URL in Settings."
+                    }
                     trySend(ChatStreamEvent.Error(msg))
                     close()
                 }
@@ -252,5 +275,58 @@ class CompanionApiClient {
 
         val source = factory.newEventSource(request, listener)
         awaitClose { source.cancel() }
+    }
+
+    companion object {
+        const val EMULATOR_LOOPBACK_ERROR =
+            "Backend URL is set to emulator address (10.0.2.2). Open Settings and enter your live https:// backend URL or PC Wi-Fi IP (e.g. http://192.168.31.x:3000)."
+
+        fun normalizeBackendUrl(rawUrl: String): String {
+            val trimmed = rawUrl.trim().trimEnd('/')
+            if (trimmed.isEmpty()) return "http://10.0.2.2:3000"
+            if (trimmed.startsWith("http://", ignoreCase = true) ||
+                trimmed.startsWith("https://", ignoreCase = true)
+            ) {
+                return trimmed
+            }
+            val lower = trimmed.lowercase()
+            val isLocalHost = lower.startsWith("localhost") ||
+                lower.startsWith("127.") ||
+                lower.startsWith("10.") ||
+                lower.startsWith("192.168.") ||
+                Regex("^172\\.(1[6-9]|2\\d|3[01])\\.").containsMatchIn(lower)
+            return if (isLocalHost) "http://$trimmed" else "https://$trimmed"
+        }
+
+        fun isAndroidEmulator(): Boolean {
+            return Build.FINGERPRINT.startsWith("generic") ||
+                Build.FINGERPRINT.startsWith("unknown") ||
+                Build.MODEL.contains("google_sdk") ||
+                Build.MODEL.contains("Emulator") ||
+                Build.MODEL.contains("Android SDK built for x86") ||
+                Build.MANUFACTURER.contains("Genymotion") ||
+                Build.HARDWARE.contains("goldfish") ||
+                Build.HARDWARE.contains("ranchu") ||
+                Build.PRODUCT.contains("sdk_gphone") ||
+                Build.PRODUCT.contains("emulator")
+        }
+
+        fun isEmulatorOnlyLoopbackOnPhysicalDevice(normalizedUrl: String): Boolean {
+            return normalizedUrl.contains("://10.0.2.2") && !isAndroidEmulator()
+        }
+
+        fun friendlyConnectionError(baseUrl: String, error: Throwable): String {
+            val raw = error.message.orEmpty()
+            return when {
+                baseUrl.contains("://10.0.2.2") && !isAndroidEmulator() -> EMULATOR_LOOPBACK_ERROR
+                raw.contains("CLEARTEXT", ignoreCase = true) ->
+                    "HTTP blocked for $baseUrl. Use https:// or rebuild with debug network config."
+                error is SocketTimeoutException || error is ConnectException ->
+                    "Cannot reach $baseUrl. Make sure the server is running and update Backend URL in Settings."
+                error is UnknownHostException ->
+                    "Invalid backend host in $baseUrl. Check your internet or Backend URL in Settings."
+                else -> raw.ifBlank { "Unable to reach $baseUrl. Check Backend URL in Settings." }
+            }
+        }
     }
 }

@@ -269,8 +269,23 @@ fun Zero02App(
                                     text = uiState.voiceError ?: "",
                                     color = Color(0xFFFECDD3),
                                     fontSize = 12.sp,
+                                    lineHeight = 16.sp,
                                     modifier = Modifier.weight(1f)
                                 )
+                                val vErr = uiState.voiceError.orEmpty()
+                                if (vErr.contains("Settings", ignoreCase = true) ||
+                                    vErr.contains("10.0.2.2") ||
+                                    vErr.contains("Cannot reach", ignoreCase = true)
+                                ) {
+                                    TextButton(onClick = { viewModel.openSettings() }) {
+                                        Text(
+                                            text = "Settings",
+                                            color = Color.White,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
                                 TextButton(onClick = { viewModel.dismissVoiceError() }) {
                                     Icon(
                                         imageVector = Icons.Rounded.Close,

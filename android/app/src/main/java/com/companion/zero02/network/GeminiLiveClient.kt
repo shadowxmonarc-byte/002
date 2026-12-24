@@ -38,7 +38,12 @@ class GeminiLiveClient(
         persona: String
     ) {
         disconnect()
-        val wsBase = toWebSocketBase(backendUrl)
+        val normalizedHttp = CompanionApiClient.normalizeBackendUrl(backendUrl)
+        if (CompanionApiClient.isEmulatorOnlyLoopbackOnPhysicalDevice(normalizedHttp)) {
+            onEvent(LiveSocketEvent.Error(CompanionApiClient.EMULATOR_LOOPBACK_ERROR))
+            return
+        }
+        val wsBase = toWebSocketBase(normalizedHttp)
         val uri = Uri.parse("$wsBase/ws/live").buildUpon()
             .appendQueryParameter("sessionId", sessionId)
             .appendQueryParameter("voice", voiceName)
@@ -95,9 +100,10 @@ class GeminiLiveClient(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                val msg = t.message
-                    ?: response?.let { "Live connection failed (HTTP ${it.code})" }
-                    ?: "Voice connection failed. Check Backend URL in Settings."
+                val msg = when {
+                    response != null -> "Live connection failed (HTTP ${response.code}). Check Backend URL in Settings."
+                    else -> CompanionApiClient.friendlyConnectionError(normalizedHttp, t)
+                }
                 onEvent(LiveSocketEvent.Error(msg))
             }
         })

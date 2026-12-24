@@ -558,7 +558,7 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun updateSettings(newSettings: CompanionSettings) {
         val normalized = newSettings.copy(
-            backendUrl = newSettings.backendUrl.trim().trimEnd('/')
+            backendUrl = CompanionApiClient.normalizeBackendUrl(newSettings.backendUrl)
         )
         settingsStore.save(normalized)
         _uiState.update { it.copy(settings = normalized) }
