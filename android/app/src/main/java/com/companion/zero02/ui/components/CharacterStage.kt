@@ -1,5 +1,6 @@
 package com.companion.zero02.ui.components
 
+import android.content.Context
 import android.net.Uri
 import android.view.TextureView
 import androidx.compose.foundation.BorderStroke
@@ -42,6 +43,11 @@ import com.companion.zero02.data.FacialExpression
 import com.companion.zero02.data.RenderQualityPreset
 import com.companion.zero02.data.VoiceCallState
 import com.companion.zero02.ui.theme.Zero02Colors
+import com.google.android.filament.utils.Utils
+import kotlinx.coroutines.delay
+
+private const val STAGE_GUARD_PREFS = "zero02_stage_guard"
+private const val KEY_PENDING_STEP = "pending_step"
 
 @Composable
 fun CharacterStage(
@@ -65,24 +71,55 @@ fun CharacterStage(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val guardPrefs = remember {
+        context.applicationContext.getSharedPreferences(STAGE_GUARD_PREFS, Context.MODE_PRIVATE)
+    }
+
+    var safeModeReason by remember {
+        mutableStateOf(
+            guardPrefs.getString(KEY_PENDING_STEP, null)?.let { step ->
+                "3D Engine native crash at step: $step"
+            }
+        )
+    }
     var stageRef by remember { mutableStateOf<FilamentCharacterStage?>(null) }
 
     Box(modifier = modifier) {
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { ctx ->
-                TextureView(ctx).also { textureView ->
-                    val stage = FilamentCharacterStage(
-                        context = context.applicationContext,
-                        textureView = textureView,
-                        onAnimationsDiscovered = onAnimationsDiscovered,
-                        onAssetStatusChanged = onAssetStatusChanged
-                    )
-                    stageRef = stage
-                    stage.start()
+        if (safeModeReason == null) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    TextureView(ctx).also { textureView ->
+                        try {
+                            guardPrefs.edit().putString(KEY_PENDING_STEP, "UTILS_INIT").commit()
+                            Utils.init()
+
+                            guardPrefs.edit().putString(KEY_PENDING_STEP, "MODEL_VIEWER_INIT").commit()
+                            val stage = FilamentCharacterStage(
+                                context = context.applicationContext,
+                                textureView = textureView,
+                                onAnimationsDiscovered = onAnimationsDiscovered,
+                                onAssetStatusChanged = onAssetStatusChanged
+                            )
+
+                            guardPrefs.edit().putString(KEY_PENDING_STEP, "FIRST_RENDER").commit()
+                            stageRef = stage
+                            stage.start()
+                        } catch (t: Throwable) {
+                            guardPrefs.edit().remove(KEY_PENDING_STEP).commit()
+                            safeModeReason = "3D Engine error: ${t.javaClass.simpleName}: ${t.message}"
+                        }
+                    }
                 }
+            )
+        }
+
+        LaunchedEffect(stageRef) {
+            if (stageRef != null) {
+                delay(1500L)
+                guardPrefs.edit().remove(KEY_PENDING_STEP).commit()
             }
-        )
+        }
 
         DisposableEffect(lifecycleOwner, stageRef) {
             val stage = stageRef
@@ -96,7 +133,10 @@ fun CharacterStage(
             lifecycleOwner.lifecycle.addObserver(observer)
             onDispose {
                 lifecycleOwner.lifecycle.removeObserver(observer)
-                stage?.destroy()
+                try {
+                    stage?.destroy()
+                } catch (_: Throwable) {
+                }
             }
         }
 
@@ -110,26 +150,73 @@ fun CharacterStage(
         }
 
         LaunchedEffect(stageRef, qualityPreset) {
-            stageRef?.applyQualityPreset(qualityPreset)
+            try {
+                stageRef?.applyQualityPreset(qualityPreset)
+            } catch (_: Throwable) {
+            }
         }
 
         SideEffect {
-            stageRef?.updatePlaybackState(
-                voiceState = voiceState,
-                audioLevel = audioLevel,
-                expression = currentExpression,
-                mood = currentMood,
-                chatMode = chatMode,
-                isTalking = isTalking,
-                idleIndex = idleAnimIndex,
-                speakingIndex = speakingAnimIndex,
-                manualOverride = manualOverride,
-                selectedIndex = selectedAnimIndex
-            )
+            try {
+                stageRef?.updatePlaybackState(
+                    voiceState = voiceState,
+                    audioLevel = audioLevel,
+                    expression = currentExpression,
+                    mood = currentMood,
+                    chatMode = chatMode,
+                    isTalking = isTalking,
+                    idleIndex = idleAnimIndex,
+                    speakingIndex = speakingAnimIndex,
+                    manualOverride = manualOverride,
+                    selectedIndex = selectedAnimIndex
+                )
+            } catch (_: Throwable) {
+            }
         }
 
-        // Empty-stage prompt only if neither bundled character.glb nor custom GLB is loaded
-        if (!characterStatus.isLoaded && characterStatus.errorMessage != null && !chatMode) {
+        // Safe Mode card if Filament crashed natively or threw an error
+        val safeError = safeModeReason
+        if (safeError != null && !chatMode) {
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(24.dp),
+                shape = RoundedCornerShape(20.dp),
+                color = Zero02Colors.SurfaceDark.copy(alpha = 0.94f),
+                border = BorderStroke(1.dp, Zero02Colors.BorderSubtle)
+            ) {
+                Column(
+                    modifier = Modifier.padding(22.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Text(
+                        text = "3D Engine Safe Mode",
+                        color = Zero02Colors.TextPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = safeError,
+                        color = Zero02Colors.TextMuted,
+                        fontSize = 13.sp,
+                        textAlign = TextAlign.Center,
+                        lineHeight = 18.sp
+                    )
+                    Spacer(modifier = Modifier.height(16.dp))
+                    Button(
+                        onClick = {
+                            guardPrefs.edit().remove(KEY_PENDING_STEP).commit()
+                            safeModeReason = null
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = Zero02Colors.RoseAccent)
+                    ) {
+                        Text("Retry 3D Engine")
+                    }
+                }
+            }
+        } else if (!characterStatus.isLoaded && characterStatus.errorMessage != null && !chatMode) {
             Surface(
                 modifier = Modifier
                     .align(Alignment.Center)
