@@ -300,15 +300,29 @@ async function startServer() {
   const pendingUploads = new Map<string, PendingGlbUpload>();
   const MAX_GLB_BYTES = 250 * 1024 * 1024; // 250 MB
 
-  async function cleanupStaleUploads() {
-    const cutoff = Date.now() - 15 * 60 * 1000;
+  async function cleanupStaleUploads(maxAgeMs = 15 * 60 * 1000) {
+    const cutoff = Date.now() - maxAgeMs;
     for (const [id, session] of pendingUploads.entries()) {
       if (session.createdAt < cutoff) {
         pendingUploads.delete(id);
         await fs.promises.unlink(session.tempPath).catch(() => {});
       }
     }
+    try {
+      const files = await fs.promises.readdir(MODELS_DIR);
+      for (const name of files) {
+        if (!name.startsWith(".upload_") || !name.endsWith(".part")) continue;
+        const fullPath = path.join(MODELS_DIR, name);
+        const stat = await fs.promises.stat(fullPath).catch(() => null);
+        if (stat && stat.mtimeMs < cutoff) {
+          await fs.promises.unlink(fullPath).catch(() => {});
+        }
+      }
+    } catch {
+      // models dir may not exist yet
+    }
   }
+  void cleanupStaleUploads(0);
 
   app.post("/api/model/upload/init", async (req, res) => {
     try {

@@ -34,7 +34,7 @@ object GlbCompatibilityProcessor {
 
     private const val MAX_SKIN_BONES = 200
     private const val MAX_TEXTURE_DIM = 2048
-    private const val CACHE_VERSION = "v2"
+    private const val CACHE_VERSION = "v3"
 
     fun loadAssetAsCompatibleGlbBuffer(context: Context, assetPath: String): ByteBuffer {
         val rawFile = materializeAssetToTempFile(context, assetPath)
@@ -54,6 +54,9 @@ object GlbCompatibilityProcessor {
                     input.copyTo(output, bufferSize = 128 * 1024)
                 }
             } ?: throw IllegalStateException("Cannot open selected GLB file.")
+            if (tempIn.length() < 20L) {
+                throw IllegalArgumentException("Selected file is empty or not a valid .glb model.")
+            }
             val sig = "uri_${uri.toString().hashCode()}_${tempIn.length()}"
             processFileWithCache(context, tempIn, sig)
         } finally {
@@ -83,6 +86,13 @@ object GlbCompatibilityProcessor {
 
         if (cachedFile.exists() && cachedFile.length() > 20L) {
             return readFileToDirectBuffer(cachedFile)
+        }
+
+        // Remove stale cached models so mobile storage & cache stay lean
+        cacheDir.listFiles()?.forEach { f ->
+            if (f != cachedFile && (f.name.endsWith(".glb") || f.name.endsWith(".tmp") || f.name.endsWith(".bin"))) {
+                f.delete()
+            }
         }
 
         val tmpOut = File(cacheDir, "${CACHE_VERSION}_$safeName.tmp")
@@ -169,86 +179,105 @@ object GlbCompatibilityProcessor {
             val accessors = root.optJSONArray("accessors") ?: JSONArray().also { root.put("accessors", it) }
 
             val canRebuildDisjointBvs = bufferViewsDisjoint(bufferViews)
-            val newBinStream = ByteArrayOutputStream(max(1024 * 1024, binLength / 2))
+            val tmpBinFile = File.createTempFile("zero02_bin_", ".bin", outputFile.parentFile)
+            try {
+                var binBytesWritten = 0L
+                FileOutputStream(tmpBinFile).use { binFos ->
+                    if (canRebuildDisjointBvs && downscaledImages.isNotEmpty()) {
+                        // Rebuild bufferViews sequentially to shrink BIN size after downscaling 4K textures
+                        val imgByBv = downscaledImages.values.associateBy { it.bufferViewIndex }
+                        for (bvIdx in 0 until bufferViews.length()) {
+                            val bv = bufferViews.getJSONObject(bvIdx)
+                            val newOffset = padFileStreamTo4(binFos, binBytesWritten)
+                            binBytesWritten = newOffset.toLong()
+                            val replacement = imgByBv[bvIdx]
+                            if (replacement != null) {
+                                binFos.write(replacement.encodedBytes)
+                                binBytesWritten += replacement.encodedBytes.size
+                                bv.put("byteOffset", newOffset)
+                                bv.put("byteLength", replacement.encodedBytes.size)
+                                val imgObj = root.getJSONArray("images").getJSONObject(replacement.imageIndex)
+                                imgObj.put("mimeType", replacement.mimeType)
+                            } else if (binOffset >= 0L) {
+                                val oldOff = bv.optInt("byteOffset", 0)
+                                val oldLen = bv.getInt("byteLength")
+                                binBytesWritten += copyRangeFromRafToStream(raf, binOffset + oldOff, oldLen, binFos)
+                                bv.put("byteOffset", newOffset)
+                            }
+                        }
+                    } else {
+                        // Keep original BIN byte offsets intact and append any replacements/new buffers
+                        if (binOffset >= 0L && binLength > 0) {
+                            binBytesWritten += copyRangeFromRafToStream(raf, binOffset, binLength, binFos)
+                        }
+                        for (replacement in downscaledImages.values) {
+                            val newOffset = padFileStreamTo4(binFos, binBytesWritten)
+                            binBytesWritten = newOffset.toLong()
+                            binFos.write(replacement.encodedBytes)
+                            binBytesWritten += replacement.encodedBytes.size
+                            val bv = bufferViews.getJSONObject(replacement.bufferViewIndex)
+                            bv.put("byteOffset", newOffset)
+                            bv.put("byteLength", replacement.encodedBytes.size)
+                            val imgObj = root.getJSONArray("images").getJSONObject(replacement.imageIndex)
+                            imgObj.put("mimeType", replacement.mimeType)
+                        }
+                    }
 
-            if (canRebuildDisjointBvs && downscaledImages.isNotEmpty()) {
-                // Rebuild bufferViews sequentially to shrink BIN size after downscaling 4K textures
-                val imgByBv = downscaledImages.values.associateBy { it.bufferViewIndex }
-                for (bvIdx in 0 until bufferViews.length()) {
-                    val bv = bufferViews.getJSONObject(bvIdx)
-                    val newOffset = padStreamTo4(newBinStream)
-                    val replacement = imgByBv[bvIdx]
-                    if (replacement != null) {
-                        newBinStream.write(replacement.encodedBytes)
-                        bv.put("byteOffset", newOffset)
-                        bv.put("byteLength", replacement.encodedBytes.size)
-                        val imgObj = root.getJSONArray("images").getJSONObject(replacement.imageIndex)
-                        imgObj.put("mimeType", replacement.mimeType)
-                    } else if (binOffset >= 0L) {
-                        val oldOff = bv.optInt("byteOffset", 0)
-                        val oldLen = bv.getInt("byteLength")
-                        copyRangeFromRaf(raf, binOffset + oldOff, oldLen, newBinStream)
-                        bv.put("byteOffset", newOffset)
+                    if (needsSkinSplit) {
+                        val skinExtra = ByteArrayOutputStream(256 * 1024)
+                        val baseOff = padFileStreamTo4(binFos, binBytesWritten)
+                        binBytesWritten = baseOff.toLong()
+                        splitOversizedSkins(raf, binOffset, root, bufferViews, accessors, skinExtra, baseOff)
+                        val extraBytes = skinExtra.toByteArray()
+                        binFos.write(extraBytes)
+                        binBytesWritten += extraBytes.size
+                    }
+
+                    binBytesWritten = padFileStreamTo4(binFos, binBytesWritten).toLong()
+                }
+
+                val finalBinLen = binBytesWritten.toInt()
+                val buffers = root.optJSONArray("buffers") ?: JSONArray().also { root.put("buffers", it) }
+                if (buffers.length() == 0) {
+                    buffers.put(JSONObject().put("byteLength", finalBinLen))
+                } else {
+                    buffers.getJSONObject(0).put("byteLength", finalBinLen)
+                }
+
+                val rawJsonOut = root.toString().toByteArray(Charsets.UTF_8)
+                val jsonPad = (4 - (rawJsonOut.size % 4)) % 4
+                val paddedJsonLen = rawJsonOut.size + jsonPad
+                val totalGlbLen = 12 + 8 + paddedJsonLen + 8 + finalBinLen
+
+                FileOutputStream(outputFile).use { fos ->
+                    val hdrBuf = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
+                        .putInt(GLB_MAGIC)
+                        .putInt(GLB_VERSION)
+                        .putInt(totalGlbLen)
+                    fos.write(hdrBuf.array())
+
+                    val jsonChunkHdr = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+                        .putInt(paddedJsonLen)
+                        .putInt(CHUNK_JSON)
+                    fos.write(jsonChunkHdr.array())
+                    fos.write(rawJsonOut)
+                    for (i in 0 until jsonPad) {
+                        fos.write(0x20)
+                    }
+
+                    val binChunkHdr = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+                        .putInt(finalBinLen)
+                        .putInt(CHUNK_BIN)
+                    fos.write(binChunkHdr.array())
+
+                    tmpBinFile.inputStream().use { input ->
+                        input.copyTo(fos, bufferSize = 128 * 1024)
                     }
                 }
-            } else {
-                // Keep original BIN byte offsets intact and append any replacements/new buffers
-                if (binOffset >= 0L && binLength > 0) {
-                    copyRangeFromRaf(raf, binOffset, binLength, newBinStream)
-                }
-                for (replacement in downscaledImages.values) {
-                    val newOffset = padStreamTo4(newBinStream)
-                    newBinStream.write(replacement.encodedBytes)
-                    val bv = bufferViews.getJSONObject(replacement.bufferViewIndex)
-                    bv.put("byteOffset", newOffset)
-                    bv.put("byteLength", replacement.encodedBytes.size)
-                    val imgObj = root.getJSONArray("images").getJSONObject(replacement.imageIndex)
-                    imgObj.put("mimeType", replacement.mimeType)
-                }
+                return true
+            } finally {
+                tmpBinFile.delete()
             }
-
-            if (needsSkinSplit) {
-                splitOversizedSkins(raf, binOffset, root, bufferViews, accessors, newBinStream)
-            }
-
-            padStreamTo4(newBinStream)
-            val finalBinBytes = newBinStream.toByteArray()
-
-            val buffers = root.optJSONArray("buffers") ?: JSONArray().also { root.put("buffers", it) }
-            if (buffers.length() == 0) {
-                buffers.put(JSONObject().put("byteLength", finalBinBytes.size))
-            } else {
-                buffers.getJSONObject(0).put("byteLength", finalBinBytes.size)
-            }
-
-            val rawJsonOut = root.toString().toByteArray(Charsets.UTF_8)
-            val jsonPad = (4 - (rawJsonOut.size % 4)) % 4
-            val paddedJsonLen = rawJsonOut.size + jsonPad
-            val totalGlbLen = 12 + 8 + paddedJsonLen + 8 + finalBinBytes.size
-
-            FileOutputStream(outputFile).use { fos ->
-                val hdrBuf = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
-                    .putInt(GLB_MAGIC)
-                    .putInt(GLB_VERSION)
-                    .putInt(totalGlbLen)
-                fos.write(hdrBuf.array())
-
-                val jsonChunkHdr = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
-                    .putInt(paddedJsonLen)
-                    .putInt(CHUNK_JSON)
-                fos.write(jsonChunkHdr.array())
-                fos.write(rawJsonOut)
-                for (i in 0 until jsonPad) {
-                    fos.write(0x20)
-                }
-
-                val binChunkHdr = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
-                    .putInt(finalBinBytes.size)
-                    .putInt(CHUNK_BIN)
-                fos.write(binChunkHdr.array())
-                fos.write(finalBinBytes)
-            }
-            return true
         }
     }
 
@@ -300,20 +329,26 @@ object GlbCompatibilityProcessor {
                 inSampleSize = sampleSize
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
-            val bitmap = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts) ?: continue
+            val bitmap = try {
+                BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
+            } catch (_: Throwable) {
+                null
+            } ?: continue
             val encoded = try {
                 val origMime = img.optString("mimeType", "image/png").lowercase()
-                val isJpeg = origMime.contains("jpeg") || origMime.contains("jpg")
-                val out = ByteArrayOutputStream(rawBytes.size / 2)
-                if (isJpeg) {
-                    bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                val useJpeg = origMime.contains("jpeg") || origMime.contains("jpg") || !bitmap.hasAlpha()
+                val out = ByteArrayOutputStream(max(64 * 1024, rawBytes.size / 4))
+                if (useJpeg) {
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, 90, out)
                 } else {
-                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 90, out)
                 }
-                out.toByteArray() to (if (isJpeg) "image/jpeg" else "image/png")
+                out.toByteArray() to (if (useJpeg) "image/jpeg" else "image/png")
+            } catch (_: Throwable) {
+                null
             } finally {
                 bitmap.recycle()
-            }
+            } ?: continue
 
             result[i] = DownscaledImage(
                 imageIndex = i,
@@ -337,7 +372,8 @@ object GlbCompatibilityProcessor {
         root: JSONObject,
         bufferViews: JSONArray,
         accessors: JSONArray,
-        binOut: ByteArrayOutputStream
+        binOut: ByteArrayOutputStream,
+        binBaseOffset: Int
     ) {
         val origSkins = root.optJSONArray("skins") ?: return
         val nodes = root.optJSONArray("nodes") ?: return
@@ -436,7 +472,7 @@ object GlbCompatibilityProcessor {
                         bufferViews = bufferViews,
                         selectedJoints = sortedJoints
                     )
-                    val ibmOffset = padStreamTo4(binOut)
+                    val ibmOffset = binBaseOffset + padStreamTo4(binOut)
                     binOut.write(ibmBytes)
 
                     val newBvIdx = bufferViews.length()
@@ -472,7 +508,8 @@ object GlbCompatibilityProcessor {
                             bufferViews = bufferViews,
                             localMap = localMap,
                             maxLocalJoint = (sortedJoints.size - 1).coerceAtLeast(0),
-                            binOut = binOut
+                            binOut = binOut,
+                            binBaseOffset = binBaseOffset
                         )
                     }
                 }
@@ -564,7 +601,8 @@ object GlbCompatibilityProcessor {
         bufferViews: JSONArray,
         localMap: IntArray,
         maxLocalJoint: Int,
-        binOut: ByteArrayOutputStream
+        binOut: ByteArrayOutputStream,
+        binBaseOffset: Int
     ) {
         if (binOffset < 0L) return
         val primitives = meshObj.optJSONArray("primitives") ?: return
@@ -619,7 +657,7 @@ object GlbCompatibilityProcessor {
                 }
             }
 
-            val newOff = padStreamTo4(binOut)
+            val newOff = binBaseOffset + padStreamTo4(binOut)
             binOut.write(packedOut)
 
             val newBvIdx = bufferViews.length()
@@ -659,22 +697,32 @@ object GlbCompatibilityProcessor {
         return true
     }
 
-    private fun copyRangeFromRaf(
+    private fun copyRangeFromRafToStream(
         raf: RandomAccessFile,
         offset: Long,
         length: Int,
-        out: ByteArrayOutputStream
-    ) {
-        if (length <= 0) return
+        out: FileOutputStream
+    ): Long {
+        if (length <= 0) return 0L
         raf.seek(offset)
         val chunk = ByteArray(128 * 1024)
         var remaining = length
+        var total = 0L
         while (remaining > 0) {
             val read = raf.read(chunk, 0, minOf(chunk.size, remaining))
             if (read <= 0) break
             out.write(chunk, 0, read)
             remaining -= read
+            total += read
         }
+        return total
+    }
+
+    private fun padFileStreamTo4(stream: FileOutputStream, currentSize: Long): Int {
+        val mod = (currentSize % 4L).toInt()
+        val pad = if (mod == 0) 0 else 4 - mod
+        repeat(pad) { stream.write(0) }
+        return (currentSize + pad).toInt()
     }
 
     private fun padStreamTo4(stream: ByteArrayOutputStream): Int {

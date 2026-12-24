@@ -7,15 +7,21 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -52,6 +58,7 @@ private const val KEY_PENDING_STEP = "pending_step"
 fun CharacterStage(
     modifier: Modifier = Modifier,
     customGlbUri: Uri?,
+    customGlbReloadToken: Int = 0,
     voiceState: VoiceCallState,
     audioLevel: Float,
     currentExpression: FacialExpression,
@@ -66,7 +73,8 @@ fun CharacterStage(
     characterStatus: CharacterAssetStatus,
     onAnimationsDiscovered: (List<AnimationTrack>) -> Unit,
     onAssetStatusChanged: (CharacterAssetStatus) -> Unit,
-    onPickGlb: () -> Unit
+    onPickGlb: () -> Unit,
+    onDismissError: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -141,7 +149,7 @@ fun CharacterStage(
             }
         }
 
-        LaunchedEffect(stageRef, customGlbUri) {
+        LaunchedEffect(stageRef, customGlbUri, customGlbReloadToken) {
             val stage = stageRef ?: return@LaunchedEffect
             if (customGlbUri != null) {
                 stage.loadFromUri(customGlbUri)
@@ -217,7 +225,7 @@ fun CharacterStage(
                     }
                 }
             }
-        } else if (!characterStatus.isLoaded && characterStatus.errorMessage != null && !chatMode) {
+        } else if (!characterStatus.isLoading && !characterStatus.isLoaded && characterStatus.errorMessage != null && !chatMode) {
             Surface(
                 modifier = Modifier
                     .align(Alignment.Center)
@@ -251,6 +259,63 @@ fun CharacterStage(
                         colors = ButtonDefaults.buttonColors(containerColor = Zero02Colors.RoseAccent)
                     ) {
                         Text("Pick GLB From Device")
+                    }
+                }
+            }
+        }
+
+        // Visible loading pill when optimizing/loading a GLB in either Stage or Chat mode
+        if (characterStatus.isLoading) {
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 66.dp),
+                shape = RoundedCornerShape(20.dp),
+                color = Zero02Colors.SurfaceDark.copy(alpha = 0.92f),
+                border = BorderStroke(1.dp, Zero02Colors.BlueAccent.copy(alpha = 0.5f))
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(15.dp),
+                        strokeWidth = 2.dp,
+                        color = Zero02Colors.CyanGlow
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Loading ${characterStatus.sourceLabel}...",
+                        color = Zero02Colors.TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            }
+        } else if (characterStatus.errorMessage != null && (chatMode || characterStatus.isLoaded)) {
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 66.dp, start = 18.dp, end = 18.dp),
+                shape = RoundedCornerShape(14.dp),
+                color = Zero02Colors.SurfaceDark.copy(alpha = 0.94f),
+                border = BorderStroke(1.dp, Zero02Colors.RoseAccent.copy(alpha = 0.6f))
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = characterStatus.errorMessage,
+                        color = Zero02Colors.RoseGlow,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = onDismissError) {
+                        Text("OK", color = Zero02Colors.TextPrimary, fontSize = 12.sp)
                     }
                 }
             }

@@ -110,6 +110,7 @@ data class CompanionSettings(
 
 data class CharacterAssetStatus(
     val isLoaded: Boolean = false,
+    val isLoading: Boolean = false,
     val isMissingBundledGlb: Boolean = false,
     val sourceLabel: String = "assets/002_character.glb",
     val errorMessage: String? = null,

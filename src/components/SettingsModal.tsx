@@ -39,6 +39,7 @@ interface SettingsModalProps {
   health: HealthState | null;
   uploading: boolean;
   uploadPercent: number | null;
+  uploadStatusText?: string | null;
   onTriggerUpload: () => void;
   onResetDefault: () => void;
   onSnapshot: () => void;
@@ -82,6 +83,7 @@ export function SettingsModal({
   health,
   uploading,
   uploadPercent,
+  uploadStatusText,
   onTriggerUpload,
   onResetDefault,
   onSnapshot,
@@ -388,6 +390,18 @@ export function SettingsModal({
                   </button>
                 )}
               </div>
+
+              {uploading && uploadStatusText && (
+                <div className="p-3 rounded-xl bg-[#131B2A] border border-blue-500/40 space-y-2 text-xs text-slate-100">
+                  <div className="font-mono tabular-nums truncate">{uploadStatusText}</div>
+                  <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+                    <div
+                      className="h-full bg-blue-500 transition-[width] duration-150"
+                      style={{ width: `${uploadPercent ?? 0}%` }}
+                    />
+                  </div>
+                </div>
+              )}
 
               {stats && (
                 <>

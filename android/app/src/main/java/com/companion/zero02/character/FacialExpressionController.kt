@@ -56,6 +56,10 @@ class FacialExpressionController {
     private val lipBotBones = mutableListOf<BoneRef>()
     private val lipTopBones = mutableListOf<BoneRef>()
 
+    private val restLocalMats = mutableMapOf<Int, FloatArray>()
+    private val savedBaseMats = mutableMapOf<Int, FloatArray>()
+    private val modifiedThisFrame = mutableSetOf<Int>()
+
     var capabilities: FacialCapabilities = FacialCapabilities()
         private set
 
@@ -99,6 +103,9 @@ class FacialExpressionController {
         lipSmileBones.clear()
         lipBotBones.clear()
         lipTopBones.clear()
+        restLocalMats.clear()
+        savedBaseMats.clear()
+        modifiedThisFrame.clear()
         morphBindings = emptyList()
 
         if (asset == null) {
@@ -194,8 +201,8 @@ class FacialExpressionController {
                 val lower = rawName.lowercase()
                 if (!ignoredRigRegex.containsMatchIn(lower)) {
                     val side = when {
-                        lower.contains(".l") || lower.contains("_l") || lower.contains("left") -> 1f
-                        lower.contains(".r") || lower.contains("_r") || lower.contains("right") -> -1f
+                        Regex("(?:\\.l|_l)(?:_|$)|left").containsMatchIn(lower) -> 1f
+                        Regex("(?:\\.r|_r)(?:_|$)|right").containsMatchIn(lower) -> -1f
                         else -> 0f
                     }
                     when {
@@ -296,6 +303,74 @@ class FacialExpressionController {
     }
 
     /**
+     * Captures clean rest-pose local transforms for all controlled facial bones right after loading.
+     * Must be called once before animation playback begins so animation switches never freeze stale poses.
+     */
+    fun captureRestPose(engine: Engine) {
+        val tm = engine.transformManager
+        restLocalMats.clear()
+        savedBaseMats.clear()
+        modifiedThisFrame.clear()
+        for (entity in allControlledBoneEntities()) {
+            val inst = tm.getInstance(entity)
+            if (inst != 0) {
+                val mat = FloatArray(16)
+                tm.getTransform(inst, mat)
+                if (mat.all { it.isFinite() }) {
+                    restLocalMats[entity] = mat
+                }
+            }
+        }
+    }
+
+    /**
+     * Restores every bone touched on the previous frame back to its exact pre-expression transform.
+     * Must be called BEFORE `animator.applyAnimation(...)` so channels omitted by a GLB animation
+     * (such as lip/brow translations in rigAction.001, or all facial channels in rigAction) never drift.
+     */
+    fun revertFrame(engine: Engine) {
+        if (modifiedThisFrame.isEmpty()) return
+        val tm = engine.transformManager
+        for (entity in modifiedThisFrame) {
+            val baseMat = savedBaseMats[entity] ?: continue
+            val inst = tm.getInstance(entity)
+            if (inst != 0 && baseMat.all { it.isFinite() }) {
+                tm.setTransform(inst, baseMat)
+            }
+        }
+        modifiedThisFrame.clear()
+    }
+
+    /**
+     * Resets all controlled facial bones to their captured rest pose.
+     * Call before `animator.applyAnimation(...)` whenever switching between animation clips.
+     */
+    fun resetToRestPose(engine: Engine) {
+        modifiedThisFrame.clear()
+        savedBaseMats.clear()
+        val tm = engine.transformManager
+        for ((entity, restMat) in restLocalMats) {
+            val inst = tm.getInstance(entity)
+            if (inst != 0 && restMat.all { it.isFinite() }) {
+                tm.setTransform(inst, restMat)
+            }
+        }
+    }
+
+    private fun allControlledBoneEntities(): List<Int> = buildList {
+        headBone?.let { add(it.entity) }
+        neckBone?.let { add(it.entity) }
+        jawBone?.let { add(it.entity) }
+        eyeLeftBone?.let { add(it.entity) }
+        eyeRightBone?.let { add(it.entity) }
+        eyelidTopBones.forEach { add(it.entity) }
+        eyebrowBones.forEach { add(it.entity) }
+        lipSmileBones.forEach { add(it.entity) }
+        lipBotBones.forEach { add(it.entity) }
+        lipTopBones.forEach { add(it.entity) }
+    }.distinct()
+
+    /**
      * Call after `animator.applyAnimation(index, time)` and BEFORE `animator.updateBoneMatrices()`.
      */
     fun applyFrame(
@@ -392,16 +467,16 @@ class FacialExpressionController {
         // 5. Refined, readable head-space facial bone offsets (Neutral = zero facial offsets except blink)
         val unit = eyeDistWorld
 
-        // Jaw + direct lip parting: jaw rotation alone barely separates lips on this rig
-        val jawDeg = max(smoothedLip * 2.75f, max(wSurprised * 1.95f, wExcited * 0.8f))
+        // Jaw + direct lip parting: kept gently bounded so outline meshes never tear around mouth corners
+        val jawDeg = max(smoothedLip * 2.35f, max(wSurprised * 1.85f, wExcited * 0.65f))
         if (jawDeg > 0.1f) {
             jawBone?.let { jaw ->
                 applyHeadSpaceDelta(tm, jaw.entity, rotAxisWorld = headRight, rotDeg = jawDeg)
             }
         }
 
-        val lipTopLift = max(smoothedLip * 0.022f, max(wSurprised * 0.032f, wExcited * 0.012f)) * unit
-        val lipBotDrop = max(smoothedLip * 0.032f, max(wSurprised * 0.040f, wExcited * 0.016f)) * unit
+        val lipTopLift = max(smoothedLip * 0.018f, max(wSurprised * 0.026f, wExcited * 0.009f)) * unit
+        val lipBotDrop = max(smoothedLip * 0.024f, max(wSurprised * 0.032f, wExcited * 0.011f)) * unit
         if (lipTopLift > 0.0001f && lipTopBones.isNotEmpty()) {
             for (lip in lipTopBones) {
                 applyHeadSpaceDelta(
@@ -442,11 +517,11 @@ class FacialExpressionController {
         // Upper eyelids only (lower eyelids kept untouched to preserve cheek skin over eyeballs)
         val lidExprDeg =
             wShy * 3.9f +
-                wSad * 5.4f +
-                wAngry * 5.0f -
-                wSurprised * 6.6f -
-                wExcited * 4.1f -
-                wHappy * 1.3f
+                wSad * 5.2f +
+                wAngry * 4.8f -
+                wSurprised * 5.8f -
+                wExcited * 3.1f -
+                wHappy * 1.2f
         val topLidDeg = lidExprDeg * (1f - blinkAmount * 0.85f) + blinkAmount * 19.5f
         if (abs(topLidDeg) > 0.04f || wConfused > 0.01f) {
             for (lid in eyelidTopBones) {
@@ -464,16 +539,16 @@ class FacialExpressionController {
 
         // Eyebrows: transformed cleanly along anatomical headUp & headForward axes
         val baseBrowLift =
-            (wSurprised * 0.058f + wExcited * 0.042f + wHappy * 0.022f + wShy * 0.012f - wAngry * 0.036f - wSad * 0.022f) * unit
+            (wSurprised * 0.052f + wExcited * 0.034f + wHappy * 0.020f + wShy * 0.012f - wAngry * 0.034f - wSad * 0.020f) * unit
         if (abs(baseBrowLift) > 0.0001f || wSad > 0.01f || wAngry > 0.01f || wShy > 0.01f || wConfused > 0.01f) {
             for (brow in eyebrowBones) {
                 val innerDy = when {
-                    brow.isInnerBrow -> (wShy * 0.018f + wSad * 0.034f - wAngry * 0.026f) * unit
-                    brow.isOuterBrow -> -wSad * 0.018f * unit
+                    brow.isInnerBrow -> (wShy * 0.018f + wSad * 0.032f - wAngry * 0.024f) * unit
+                    brow.isOuterBrow -> -wSad * 0.016f * unit
                     else -> 0f
                 }
-                val confusedDy = brow.sideSign * wConfused * 0.040f * unit
-                val rollDeg = brow.sideSign * (wAngry * 9.2f - wSad * 8.0f - wShy * 4.3f) + wConfused * 5.4f
+                val confusedDy = brow.sideSign * wConfused * 0.036f * unit
+                val rollDeg = brow.sideSign * (wAngry * 8.8f - wSad * 7.6f - wShy * 4.2f) + wConfused * 5.0f
                 val totalUp = baseBrowLift + innerDy + confusedDy
                 applyHeadSpaceDelta(
                     tm = tm,
@@ -488,8 +563,8 @@ class FacialExpressionController {
         }
 
         // Lip corners: cute anime smiles, soft sadness, slight narrowed corners on Surprised "o"
-        val smileLift = (wHappy * 0.030f + wExcited * 0.036f + wShy * 0.018f - wSad * 0.026f - wAngry * 0.018f) * unit
-        val smileWide = (wHappy * 0.020f + wExcited * 0.024f + wShy * 0.010f - wSurprised * 0.018f) * unit
+        val smileLift = (wHappy * 0.024f + wExcited * 0.026f + wShy * 0.015f - wSad * 0.022f - wAngry * 0.016f) * unit
+        val smileWide = (wHappy * 0.015f + wExcited * 0.016f + wShy * 0.008f - wSurprised * 0.014f) * unit
         if (abs(smileLift) > 0.0001f || abs(smileWide) > 0.0001f || wConfused > 0.01f) {
             for (corner in lipSmileBones) {
                 val asymY = smileLift + corner.sideSign * wConfused * 0.012f * unit
@@ -558,8 +633,8 @@ class FacialExpressionController {
 
             val dx = lx - rx; val dy = ly - ry; val dz = lz - rz
             val d = hypot(hypot(dx, dy), dz)
-            if (d > 0.01f) {
-                eyeDistWorld = d
+            if (d > 0.01f && d.isFinite()) {
+                eyeDistWorld = d.coerceIn(0.02f * headScale, 0.45f * headScale)
                 headRight[0] = dx / d; headRight[1] = dy / d; headRight[2] = dz / d
             } else {
                 headRight[0] = 1f; headRight[1] = 0f; headRight[2] = 0f
@@ -605,6 +680,10 @@ class FacialExpressionController {
         if (instance == 0) return
 
         tm.getTransform(instance, tempLocalMat)
+        if (modifiedThisFrame.add(entity)) {
+            val saved = savedBaseMats.getOrPut(entity) { FloatArray(16) }
+            System.arraycopy(tempLocalMat, 0, saved, 0, 16)
+        }
 
         // Apply world-space translation converted into parent local space
         if (dWorldX != 0f || dWorldY != 0f || dWorldZ != 0f) {

@@ -50,6 +50,9 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
     )
     val customGlbUri: StateFlow<Uri?> = _customGlbUri.asStateFlow()
 
+    private val _customGlbReloadToken = MutableStateFlow(0)
+    val customGlbReloadToken: StateFlow<Int> = _customGlbReloadToken.asStateFlow()
+
     private var chatJob: Job? = null
     private var expressionResetJob: Job? = null
     private var textTalkPulseJob: Job? = null
@@ -191,16 +194,32 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
                 uri,
                 Intent.FLAG_GRANT_READ_URI_PERMISSION
             )
-        } catch (_: SecurityException) {
-            // Provider may not grant persistable permission; still valid for current session
+        } catch (_: Exception) {
+            // Provider may not grant persistable permission; still readable for current session
         }
         settingsStore.saveCustomGlbUri(uri.toString())
+        _uiState.update {
+            it.copy(
+                characterStatus = it.characterStatus.copy(
+                    isLoading = true,
+                    errorMessage = null
+                )
+            )
+        }
         _customGlbUri.value = uri
+        _customGlbReloadToken.value += 1
     }
 
     fun clearCustomGlb() {
         settingsStore.saveCustomGlbUri(null)
         _customGlbUri.value = null
+        _customGlbReloadToken.value += 1
+    }
+
+    fun dismissCharacterError() {
+        _uiState.update {
+            it.copy(characterStatus = it.characterStatus.copy(errorMessage = null))
+        }
     }
 
     fun startVoiceCall() {

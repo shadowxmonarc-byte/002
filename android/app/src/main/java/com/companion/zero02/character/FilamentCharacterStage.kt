@@ -122,6 +122,7 @@ class FilamentCharacterStage(
     private var assetResourcesReady = false
     private var assetEntitiesAdded = false
     private var reportedFirstFrame = false
+    private var lastActiveAnimIndex = -1
 
     private var keyLightEntity = 0
     private var fillLightEntity = 0
@@ -453,6 +454,14 @@ class FilamentCharacterStage(
     suspend fun loadBundledCharacter() {
         val label = "assets/002_character.glb"
         if (isDestroyed) return
+        onAssetStatusChanged(
+            CharacterAssetStatus(
+                isLoaded = currentAsset != null,
+                isLoading = true,
+                sourceLabel = label,
+                errorMessage = null
+            )
+        )
         try {
             onStageStep("GLB_PREPARE")
             val buffer = withContext(Dispatchers.IO) {
@@ -476,20 +485,22 @@ class FilamentCharacterStage(
             onAssetStatusChanged(
                 CharacterAssetStatus(
                     isLoaded = false,
+                    isLoading = false,
                     isMissingBundledGlb = true,
                     sourceLabel = label,
                     errorMessage = "002_character.glb not found in app/src/main/assets/. Place your GLB at android/app/src/main/assets/002_character.glb."
                 )
             )
             onFirstCharacterFrameRendered()
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
             onAnimationsDiscovered(emptyList())
             onAssetStatusChanged(
                 CharacterAssetStatus(
                     isLoaded = false,
+                    isLoading = false,
                     isMissingBundledGlb = false,
                     sourceLabel = label,
-                    errorMessage = e.message ?: "Failed to load bundled 002_character.glb"
+                    errorMessage = t.message ?: "Failed to load bundled 002_character.glb (${t.javaClass.simpleName})"
                 )
             )
             onFirstCharacterFrameRendered()
@@ -499,6 +510,14 @@ class FilamentCharacterStage(
     suspend fun loadFromUri(uri: Uri) {
         val label = uri.lastPathSegment ?: "Picked GLB"
         if (isDestroyed) return
+        onAssetStatusChanged(
+            CharacterAssetStatus(
+                isLoaded = currentAsset != null,
+                isLoading = true,
+                sourceLabel = label,
+                errorMessage = null
+            )
+        )
         try {
             onStageStep("GLB_PREPARE")
             val buffer = withContext(Dispatchers.IO) {
@@ -507,13 +526,14 @@ class FilamentCharacterStage(
             if (!isDestroyed) {
                 applyGlbBuffer(buffer, label)
             }
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
             onAssetStatusChanged(
                 CharacterAssetStatus(
-                    isLoaded = false,
+                    isLoaded = currentAsset != null,
+                    isLoading = false,
                     isMissingBundledGlb = false,
                     sourceLabel = label,
-                    errorMessage = e.message ?: "Unable to load selected GLB file."
+                    errorMessage = t.message ?: "Unable to load selected GLB file (${t.javaClass.simpleName})."
                 )
             )
             onFirstCharacterFrameRendered()
@@ -539,6 +559,7 @@ class FilamentCharacterStage(
 
         destroyCurrentAsset()
         reportedFirstFrame = false
+        lastActiveAnimIndex = -1
 
         // Keep directBuffer strongly referenced until async ResourceLoader completes
         activeGlbBuffer = directBuffer
@@ -569,6 +590,7 @@ class FilamentCharacterStage(
         applyRootFramingTransform(snapImmediate = true, deltaSeconds = 0.016f)
 
         expressionController.bindAsset(asset)
+        expressionController.captureRestPose(engine)
 
         val tracks = if (animator != null && animator.animationCount > 0) {
             (0 until animator.animationCount).map { idx ->
@@ -588,6 +610,7 @@ class FilamentCharacterStage(
         onAssetStatusChanged(
             CharacterAssetStatus(
                 isLoaded = true,
+                isLoading = false,
                 isMissingBundledGlb = false,
                 sourceLabel = sourceLabel,
                 errorMessage = null,
@@ -858,6 +881,11 @@ class FilamentCharacterStage(
 
                 val animator = asset.instance?.animator
                 val talkingActive = isTalking || voiceState == VoiceCallState.SPEAKING
+                val mouthTarget = if (talkingActive) {
+                    if (voiceState == VoiceCallState.SPEAKING) audioLevel else 0.52f
+                } else {
+                    0f
+                }
                 if (animator != null && animator.animationCount > 0) {
                     val count = animator.animationCount
                     val activeIndex = when {
@@ -866,15 +894,16 @@ class FilamentCharacterStage(
                             speakingAnimIndex
                         else -> idleAnimIndex.coerceIn(0, count - 1)
                     }
+                    if (activeIndex != lastActiveAnimIndex) {
+                        expressionController.resetToRestPose(engine)
+                        lastActiveAnimIndex = activeIndex
+                    } else {
+                        expressionController.revertFrame(engine)
+                    }
                     val duration = animator.getAnimationDuration(activeIndex).coerceAtLeast(0.01f)
                     val animTime = (elapsedSeconds % duration).toFloat()
                     animator.applyAnimation(activeIndex, animTime)
 
-                    val mouthTarget = if (talkingActive) {
-                        if (voiceState == VoiceCallState.SPEAKING) audioLevel else 0.52f
-                    } else {
-                        0f
-                    }
                     expressionController.applyFrame(
                         engine = engine,
                         targetExpression = currentExpression,
@@ -884,6 +913,16 @@ class FilamentCharacterStage(
                     )
 
                     animator.updateBoneMatrices()
+                } else {
+                    expressionController.revertFrame(engine)
+                    expressionController.applyFrame(
+                        engine = engine,
+                        targetExpression = currentExpression,
+                        isTalking = talkingActive,
+                        mouthRms = mouthTarget,
+                        deltaSeconds = deltaSeconds
+                    )
+                    animator?.updateBoneMatrices()
                 }
             }
 

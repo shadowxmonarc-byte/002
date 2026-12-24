@@ -39,8 +39,8 @@ class GeminiLiveClient(
     ) {
         disconnect()
         val normalizedHttp = CompanionApiClient.normalizeBackendUrl(backendUrl)
-        if (CompanionApiClient.isEmulatorOnlyLoopbackOnPhysicalDevice(normalizedHttp)) {
-            onEvent(LiveSocketEvent.Error(CompanionApiClient.EMULATOR_LOOPBACK_ERROR))
+        CompanionApiClient.validationError(normalizedHttp)?.let { msg ->
+            onEvent(LiveSocketEvent.Error(msg))
             return
         }
         val wsBase = toWebSocketBase(normalizedHttp)

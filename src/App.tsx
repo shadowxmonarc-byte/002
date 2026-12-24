@@ -360,25 +360,19 @@ export default function App() {
       if (!engineRef.current) return;
       setUploading(true);
       setUploadPercent(0);
-      setUploadStatusText(`Loading "${file.name}" into 3D stage...`);
+      setUploadStatusText(`Preparing "${file.name}"...`);
       setNotice(null);
 
       const blobUrl = URL.createObjectURL(file);
       let previewError: string | null = null;
       try {
-        try {
-          await engineRef.current.loadGlbFromUrl(blobUrl, file.name);
-        } catch (err) {
-          previewError =
-            err instanceof Error ? err.message : "3D preview skipped on this device.";
-        }
-
         if (lower.endsWith(".glb")) {
-          const CHUNK_SIZE = 4 * 1024 * 1024;
+          const CHUNK_SIZE = 2 * 1024 * 1024;
           const totalSize = file.size;
           const totalChunks = Math.max(1, Math.ceil(totalSize / CHUNK_SIZE));
           const totalMb = (totalSize / (1024 * 1024)).toFixed(1);
 
+          setUploadStatusText(`Starting upload (${totalMb} MB)...`);
           const initRes = await fetch("/api/model/upload/init", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -403,21 +397,43 @@ export default function App() {
             const end = Math.min(totalSize, start + CHUNK_SIZE);
             const chunkBuf = await file.slice(start, end).arrayBuffer();
 
-            const chunkRes = await fetch(
-              `/api/model/upload/chunk?uploadId=${encodeURIComponent(uploadId)}&index=${index}`,
-              {
-                method: "POST",
-                headers: { "Content-Type": "application/octet-stream" },
-                body: chunkBuf,
+            let lastErr: Error | null = null;
+            let sentOk = false;
+            for (let attempt = 1; attempt <= 3; attempt++) {
+              try {
+                const chunkRes = await fetch(
+                  `/api/model/upload/chunk?uploadId=${encodeURIComponent(uploadId)}&index=${index}`,
+                  {
+                    method: "POST",
+                    headers: { "Content-Type": "application/octet-stream" },
+                    body: chunkBuf,
+                  }
+                );
+                const chunkData = await parseJsonSafe<{ ok?: boolean; error?: string }>(
+                  chunkRes
+                );
+                if (chunkRes.ok && chunkData.ok) {
+                  sentOk = true;
+                  break;
+                }
+                lastErr = new Error(
+                  chunkData.error || `Chunk ${index + 1}/${totalChunks} failed (HTTP ${chunkRes.status}).`
+                );
+                if (chunkRes.status >= 400 && chunkRes.status < 500 && chunkRes.status !== 408 && chunkRes.status !== 429) {
+                  break;
+                }
+              } catch (e) {
+                lastErr = e instanceof Error ? e : new Error("Network error during upload.");
               }
-            );
-            const chunkData = await parseJsonSafe<{ ok?: boolean; error?: string }>(
-              chunkRes
-            );
-            if (!chunkRes.ok || !chunkData.ok) {
-              throw new Error(
-                chunkData.error || `Chunk ${index + 1}/${totalChunks} failed.`
-              );
+              if (attempt < 3) {
+                setUploadStatusText(
+                  `Retrying part ${index + 1}/${totalChunks} (attempt ${attempt + 1}/3)...`
+                );
+                await new Promise((r) => setTimeout(r, 600 * attempt));
+              }
+            }
+            if (!sentOk) {
+              throw lastErr || new Error(`Chunk ${index + 1}/${totalChunks} failed.`);
             }
 
             const pct = Math.round((end / totalSize) * 100);
@@ -426,6 +442,7 @@ export default function App() {
             setUploadStatusText(`Uploading: ${sentMb} / ${totalMb} MB (${pct}%)`);
           }
 
+          setUploadStatusText("Finalizing 002_character.glb...");
           const completeRes = await fetch("/api/model/upload/complete", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -439,6 +456,14 @@ export default function App() {
           }
 
           await refreshServerState();
+          setUploadStatusText(`Saved! Loading 3D preview of "${file.name}"...`);
+          try {
+            await engineRef.current.loadGlbFromUrl(blobUrl, file.name);
+          } catch (err) {
+            previewError =
+              err instanceof Error ? err.message : "3D preview skipped on this device.";
+          }
+
           setNotice({
             kind: "success",
             text: previewError
@@ -446,7 +471,7 @@ export default function App() {
               : `Loaded "${file.name}" (${totalMb} MB) and synced to Android assets/002_character.glb`,
           });
         } else {
-          if (previewError) throw new Error(previewError);
+          await engineRef.current.loadGlbFromUrl(blobUrl, file.name);
           setNotice({
             kind: "success",
             text: `Previewing "${file.name}" locally. Use binary .glb for Android.`,
@@ -900,7 +925,7 @@ export default function App() {
       {uploading && uploadStatusText ? (
         <div
           role="status"
-          className="fixed top-[66px] left-4 right-4 sm:left-auto sm:right-6 sm:w-80 z-40 px-3.5 py-2.5 rounded-xl border border-blue-500/40 bg-[#131B2A] text-xs text-slate-100 shadow-lg space-y-2"
+          className="fixed top-[66px] left-4 right-4 sm:left-auto sm:right-6 sm:w-80 z-[60] px-3.5 py-2.5 rounded-xl border border-blue-500/40 bg-[#131B2A] text-xs text-slate-100 shadow-lg space-y-2"
         >
           <div className="font-mono tabular-nums truncate">{uploadStatusText}</div>
           <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
@@ -913,7 +938,7 @@ export default function App() {
       ) : notice ? (
         <div
           role="status"
-          className={`fixed top-[66px] left-4 right-4 sm:left-auto sm:right-6 sm:max-w-md z-40 flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl border text-xs shadow-lg ${
+          className={`fixed top-[66px] left-4 right-4 sm:left-auto sm:right-6 sm:max-w-md z-[60] flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl border text-xs shadow-lg ${
             notice.kind === "error"
               ? "bg-[#241318] border-rose-500/40 text-rose-100"
               : "bg-[#12211A] border-emerald-500/40 text-emerald-100"
@@ -990,6 +1015,7 @@ export default function App() {
         health={health}
         uploading={uploading}
         uploadPercent={uploadPercent}
+        uploadStatusText={uploadStatusText}
         onTriggerUpload={() => fileInputRef.current?.click()}
         onResetDefault={() => void handleResetDefault()}
         onSnapshot={handleSnapshot}

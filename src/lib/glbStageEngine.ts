@@ -1078,8 +1078,8 @@ export class GlbStageEngine {
 
   private makeBoneState(bone: THREE.Bone): BoneOffsetState {
     const lower = bone.name.toLowerCase();
-    const isLeft = /(?:\.l\b|_l\b|left|(?:0\d|eye|smile|inflate|corner|top|bot|end)l(?:_\d+|$))/.test(lower);
-    const isRight = /(?:\.r\b|_r\b|right|(?:0\d|eye|smile|inflate|corner|top|bot|end)r(?:_\d+|$))/.test(lower);
+    const isLeft = /(?:\.l(?:\b|_)|_l(?:\b|_)|left|(?:0\d|eye|smile|inflate|corner|top|bot|end)l(?:_\d+|$))/.test(lower);
+    const isRight = /(?:\.r(?:\b|_)|_r(?:\b|_)|right|(?:0\d|eye|smile|inflate|corner|top|bot|end)r(?:_\d+|$))/.test(lower);
     const sideSign = isLeft ? 1 : isRight ? -1 : 0;
     return {
       bone,
@@ -2056,15 +2056,15 @@ export class GlbStageEngine {
     const unit = this.eyeDist;
 
     // Jaw + direct lip parting: jaw rotation alone barely separates lips on this rig, so pair gentle jaw with upper/lower lip bones
-    const jawAngle = Math.max(this.smoothedLipLevel * 0.048, wSurprised * 0.034, wExcited * 0.014);
+    const jawAngle = Math.max(this.smoothedLipLevel * 0.041, wSurprised * 0.032, wExcited * 0.011);
     if (jawAngle > 0.002 && this.jawBoneState) {
       this.applyWorldDeltaToBone(this.jawBoneState, null, _faceRight, jawAngle);
     }
 
     const lipTopLift =
-      (Math.max(this.smoothedLipLevel * 0.022, wSurprised * 0.032, wExcited * 0.012)) * unit;
+      (Math.max(this.smoothedLipLevel * 0.018, wSurprised * 0.026, wExcited * 0.009)) * unit;
     const lipBotDrop =
-      (Math.max(this.smoothedLipLevel * 0.032, wSurprised * 0.040, wExcited * 0.016)) * unit;
+      (Math.max(this.smoothedLipLevel * 0.024, wSurprised * 0.032, wExcited * 0.011)) * unit;
     if (lipTopLift > 1e-5 && this.lipTopBones.length > 0) {
       _vec3C.copy(_faceUp).multiplyScalar(lipTopLift);
       for (const lip of this.lipTopBones) {
@@ -2093,11 +2093,11 @@ export class GlbStageEngine {
     // Eyelids: natural blink + expressive upper-lid aperture; lower lid kept stationary so it never clips through Eye_001/Eye_002
     const lidExprOffset =
       wShy * 0.068 +
-      wSad * 0.095 +
-      wAngry * 0.088 -
-      wSurprised * 0.115 -
-      wExcited * 0.072 -
-      wHappy * 0.022;
+      wSad * 0.091 +
+      wAngry * 0.084 -
+      wSurprised * 0.101 -
+      wExcited * 0.054 -
+      wHappy * 0.021;
     const topLidPitch = lidExprOffset * (1 - blinkAmount * 0.85) + blinkAmount * 0.34;
     if (Math.abs(topLidPitch) > 1e-4 || wConfused > 0.01) {
       for (const lid of this.eyelidTopBones) {
@@ -2111,12 +2111,12 @@ export class GlbStageEngine {
 
     // Eyebrows: clear, readable anime arcs with zero extreme distortion
     const baseBrowY =
-      (wSurprised * 0.058 +
-        wExcited * 0.042 +
-        wHappy * 0.022 +
+      (wSurprised * 0.052 +
+        wExcited * 0.034 +
+        wHappy * 0.020 +
         wShy * 0.012 -
-        wAngry * 0.036 -
-        wSad * 0.022) *
+        wAngry * 0.034 -
+        wSad * 0.020) *
       unit;
     if (
       Math.abs(baseBrowY) > 1e-5 ||
@@ -2130,24 +2130,24 @@ export class GlbStageEngine {
         const isInner = /01/.test(lowerName);
         const isOuter = /03/.test(lowerName);
         const innerOffset = isInner
-          ? (wShy * 0.018 + wSad * 0.034 - wAngry * 0.026) * unit
+          ? (wShy * 0.018 + wSad * 0.032 - wAngry * 0.024) * unit
           : isOuter
-          ? -wSad * 0.018 * unit
+          ? -wSad * 0.016 * unit
           : 0;
-        const confusedOffset = brow.sideSign * wConfused * 0.040 * unit;
+        const confusedOffset = brow.sideSign * wConfused * 0.036 * unit;
         _vec3C.copy(_faceUp).multiplyScalar(baseBrowY + innerOffset + confusedOffset);
 
-        const symRoll = brow.sideSign * (wAngry * 0.16 - wSad * 0.14 - wShy * 0.075);
-        const asymRoll = wConfused * 0.095;
+        const symRoll = brow.sideSign * (wAngry * 0.154 - wSad * 0.133 - wShy * 0.073);
+        const asymRoll = wConfused * 0.087;
         this.applyWorldDeltaToBone(brow, _vec3C, _faceForward, symRoll + asymRoll);
       }
     }
 
     // Lip corners: cute anime smiles, subtle soft sadness, slight narrowed corners on Surprised "o"
     const smileLift =
-      (wHappy * 0.030 + wExcited * 0.036 + wShy * 0.018 - wSad * 0.026 - wAngry * 0.018) * unit;
+      (wHappy * 0.024 + wExcited * 0.026 + wShy * 0.015 - wSad * 0.022 - wAngry * 0.016) * unit;
     const smileWide =
-      (wHappy * 0.020 + wExcited * 0.024 + wShy * 0.010 - wSurprised * 0.018) * unit;
+      (wHappy * 0.015 + wExcited * 0.016 + wShy * 0.008 - wSurprised * 0.014) * unit;
     if (Math.abs(smileLift) > 1e-5 || Math.abs(smileWide) > 1e-5 || wConfused > 0.01) {
       for (const corner of this.lipSmileBones) {
         const asymConfused = corner.sideSign * wConfused * 0.012 * unit;

@@ -50,6 +50,7 @@ import com.companion.zero02.data.CompanionSettings
 import com.companion.zero02.data.RenderQualityPreset
 import com.companion.zero02.data.VoiceOption
 import com.companion.zero02.network.BackendHealth
+import com.companion.zero02.network.CompanionApiClient
 import com.companion.zero02.ui.theme.Zero02Colors
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -121,13 +122,19 @@ fun SettingsSheet(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = if (characterStatus.isLoaded) {
-                            "Bundled Offline Asset: ${characterStatus.sourceLabel}"
-                        } else {
-                            characterStatus.errorMessage ?: "Loading assets/002_character.glb"
+                        text = when {
+                            characterStatus.isLoading -> "Loading & optimizing ${characterStatus.sourceLabel}..."
+                            characterStatus.errorMessage != null -> characterStatus.errorMessage
+                            characterStatus.isLoaded -> "Loaded: ${characterStatus.sourceLabel}"
+                            else -> "Loading assets/002_character.glb"
                         },
                         fontSize = 13.sp,
-                        color = if (characterStatus.isLoaded) Zero02Colors.TextPrimary else Zero02Colors.RoseGlow
+                        color = when {
+                            characterStatus.isLoading -> Zero02Colors.CyanGlow
+                            characterStatus.errorMessage != null -> Zero02Colors.RoseGlow
+                            characterStatus.isLoaded -> Zero02Colors.TextPrimary
+                            else -> Zero02Colors.TextMuted
+                        }
                     )
                     val caps = characterStatus.facialCapabilities
                     Text(
@@ -149,13 +156,19 @@ fun SettingsSheet(
                         )
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = onPickGlb) {
+                        OutlinedButton(
+                            onClick = {
+                                onPickGlb()
+                                onDismiss()
+                            },
+                            enabled = !characterStatus.isLoading
+                        ) {
                             Icon(
                                 imageVector = Icons.Rounded.FolderOpen,
                                 contentDescription = null,
                                 modifier = Modifier.padding(end = 6.dp)
                             )
-                            Text("Preview Other GLB")
+                            Text(if (characterStatus.isLoading) "Loading..." else "Pick GLB")
                         }
                         if (hasCustomGlb) {
                             TextButton(onClick = onResetBundledGlb) {
@@ -261,16 +274,20 @@ fun SettingsSheet(
 
             // Secure Backend Bridge URL
             SectionLabel("Secure Backend Bridge")
+            val normalizedDraft = CompanionApiClient.normalizeBackendUrl(backendUrl)
+            val draftValidationError = CompanionApiClient.validationError(normalizedDraft)
             OutlinedTextField(
                 value = backendUrl,
                 onValueChange = { backendUrl = it },
                 label = { Text("Backend URL") },
-                placeholder = { Text("https://your-server... or http://192.168.x.x:3000") },
+                isError = draftValidationError != null,
+                placeholder = { Text("https://my-002-app.run.app") },
                 supportingText = {
                     Text(
-                        text = "On a real phone, do not use 10.0.2.2 (emulator only). Use your deployed https:// URL or your PC's Wi-Fi IP with port 3000.",
+                        text = draftValidationError
+                            ?: "Real phone par 10.0.2.2 ya literal 'x' mat daalo. App ko publish karke live https:// URL paste karo, ya PC ka real numeric Wi-Fi IP daalo (jaise http://192.168.1.50:3000).",
                         fontSize = 11.sp,
-                        color = Zero02Colors.TextMuted,
+                        color = if (draftValidationError != null) Zero02Colors.RoseGlow else Zero02Colors.TextMuted,
                         lineHeight = 15.sp
                     )
                 },

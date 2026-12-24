@@ -59,12 +59,12 @@ class CompanionApiClient {
 
     suspend fun checkHealth(baseUrl: String): BackendHealth = withContext(Dispatchers.IO) {
         val clean = normalizeBackendUrl(baseUrl)
-        if (isEmulatorOnlyLoopbackOnPhysicalDevice(clean)) {
+        validationError(clean)?.let { msg ->
             return@withContext BackendHealth(
                 ok = false,
                 geminiConfigured = false,
                 characterGlbExists = false,
-                message = EMULATOR_LOOPBACK_ERROR
+                message = msg
             )
         }
         try {
@@ -93,7 +93,7 @@ class CompanionApiClient {
 
     suspend fun fetchVoices(baseUrl: String): List<VoiceOption> = withContext(Dispatchers.IO) {
         val clean = normalizeBackendUrl(baseUrl)
-        if (isEmulatorOnlyLoopbackOnPhysicalDevice(clean)) return@withContext defaultVoices()
+        if (validationError(clean) != null) return@withContext defaultVoices()
         try {
             val req = Request.Builder().url("$clean/api/voices").get().build()
             httpClient.newCall(req).execute().use { res ->
@@ -123,7 +123,7 @@ class CompanionApiClient {
     suspend fun fetchHistory(baseUrl: String, sessionId: String): List<ChatMessage> =
         withContext(Dispatchers.IO) {
             val clean = normalizeBackendUrl(baseUrl)
-            if (isEmulatorOnlyLoopbackOnPhysicalDevice(clean)) return@withContext emptyList()
+            if (validationError(clean) != null) return@withContext emptyList()
             try {
                 val req = Request.Builder()
                     .url("$clean/api/chat/history?sessionId=$sessionId")
@@ -156,7 +156,7 @@ class CompanionApiClient {
     suspend fun clearHistory(baseUrl: String, sessionId: String): Boolean =
         withContext(Dispatchers.IO) {
             val clean = normalizeBackendUrl(baseUrl)
-            if (isEmulatorOnlyLoopbackOnPhysicalDevice(clean)) return@withContext false
+            if (validationError(clean) != null) return@withContext false
             try {
                 val body = JSONObject().put("sessionId", sessionId).toString().toRequestBody(jsonMediaType)
                 val req = Request.Builder().url("$clean/api/chat/clear").post(body).build()
@@ -174,8 +174,8 @@ class CompanionApiClient {
         screenFrameBase64: String?
     ): Flow<ChatStreamEvent> = callbackFlow {
         val clean = normalizeBackendUrl(baseUrl)
-        if (isEmulatorOnlyLoopbackOnPhysicalDevice(clean)) {
-            trySend(ChatStreamEvent.Error(EMULATOR_LOOPBACK_ERROR))
+        validationError(clean)?.let { msg ->
+            trySend(ChatStreamEvent.Error(msg))
             close()
             awaitClose {}
             return@callbackFlow
@@ -279,7 +279,24 @@ class CompanionApiClient {
 
     companion object {
         const val EMULATOR_LOOPBACK_ERROR =
-            "Backend URL is set to emulator address (10.0.2.2). Open Settings and enter your live https:// backend URL or PC Wi-Fi IP (e.g. http://192.168.31.x:3000)."
+            "10.0.2.2 sirf Android Emulator ke liye hai. Real phone par Settings me live https:// backend URL daalo, ya PC ka real Wi-Fi IP number daalo (jaise http://192.168.1.50:3000 — 'x' mat likho)."
+
+        const val PLACEHOLDER_HOST_ERROR =
+            "Aapne example URL copy kar diya hai ('x' ya 'your-app' invalid hai). Settings me live deployed https:// URL daalo, ya PC ke ipconfig se real numeric Wi-Fi IP daalo (jaise http://192.168.1.50:3000)."
+
+        fun isPlaceholderHost(normalizedUrl: String): Boolean {
+            val lower = normalizedUrl.lowercase()
+            return Regex("://\\d+\\.\\d+\\.\\d+\\.x(:|/|$)").containsMatchIn(lower) ||
+                Regex("://\\d+\\.\\d+\\.x\\.x(:|/|$)").containsMatchIn(lower) ||
+                lower.contains("your-server") ||
+                lower.contains("your-app.run.app")
+        }
+
+        fun validationError(normalizedUrl: String): String? = when {
+            isEmulatorOnlyLoopbackOnPhysicalDevice(normalizedUrl) -> EMULATOR_LOOPBACK_ERROR
+            isPlaceholderHost(normalizedUrl) -> PLACEHOLDER_HOST_ERROR
+            else -> null
+        }
 
         fun normalizeBackendUrl(rawUrl: String): String {
             val trimmed = rawUrl.trim().trimEnd('/')
@@ -316,9 +333,9 @@ class CompanionApiClient {
         }
 
         fun friendlyConnectionError(baseUrl: String, error: Throwable): String {
+            validationError(baseUrl)?.let { return it }
             val raw = error.message.orEmpty()
             return when {
-                baseUrl.contains("://10.0.2.2") && !isAndroidEmulator() -> EMULATOR_LOOPBACK_ERROR
                 raw.contains("CLEARTEXT", ignoreCase = true) ->
                     "HTTP blocked for $baseUrl. Use https:// or rebuild with debug network config."
                 error is SocketTimeoutException || error is ConnectException ->

@@ -83,6 +83,7 @@ fun Zero02App(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val backendHealth by viewModel.backendHealth.collectAsStateWithLifecycle()
     val customGlbUri by viewModel.customGlbUri.collectAsStateWithLifecycle()
+    val customGlbReloadToken by viewModel.customGlbReloadToken.collectAsStateWithLifecycle()
 
     val isChatMode = uiState.mode == CompanionMode.TEXT_CHAT
 
@@ -106,6 +107,7 @@ fun Zero02App(
                     .fillMaxSize()
                     .zIndex(0f),
                 customGlbUri = customGlbUri,
+                customGlbReloadToken = customGlbReloadToken,
                 voiceState = uiState.voiceState,
                 audioLevel = uiState.audioLevel,
                 currentExpression = uiState.currentExpression,
@@ -120,7 +122,8 @@ fun Zero02App(
                 characterStatus = uiState.characterStatus,
                 onAnimationsDiscovered = { viewModel.onAnimationsDiscovered(it) },
                 onAssetStatusChanged = { viewModel.onCharacterStatusChanged(it) },
-                onPickGlb = onLaunchGlbPicker
+                onPickGlb = onLaunchGlbPicker,
+                onDismissError = { viewModel.dismissCharacterError() }
             )
 
             // Non-blocking Mood Atmosphere Overlay (gentle glow motes or calm rain synced with mood)
